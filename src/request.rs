@@ -5,7 +5,7 @@ use crate::{
     http::Phase,
     i18n::{t, tf},
     import,
-    model::{Assert, AuthKind, Op, Pair, Protocol},
+    model::{Assert, AuthKind, Op, Pair, Protocol, json_fault},
     shell::{badge, badge_color, millis, panel, picker, send_keys, status_color, toast},
     theme,
 };
@@ -15,7 +15,8 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
-        input::{Editor, Input},
+        highlighter::{Diagnostic, DiagnosticSeverity},
+        input::{Editor, Input, RopeExt as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::resizable_panel,
         spinner::Spinner,
@@ -26,6 +27,13 @@ use gpui_kit::{
     *,
 };
 use std::{rc::Rc, time::Duration};
+
+/// 请求体常用的类型；第一项是不带这个请求头。
+const TYPES: [(&str, &str); 5] = [("不设置 Content-Type", ""), ("JSON", "application/json"), ("表单 urlencoded", "application/x-www-form-urlencoded"), ("纯文本", "text/plain"), ("XML", "application/xml")];
+
+fn is_type(row: &Row, cx: &App) -> bool {
+    row.name.read(cx).value().trim().eq_ignore_ascii_case("content-type")
+}
 
 /// 每种协议用得到的标签。
 pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
@@ -267,7 +275,7 @@ impl Roundtrip {
             },
         ))
         .when(self.req_tab == ReqTab::Body && protocol == Protocol::Http, |bar| {
-            bar.suffix(Button::new("format-body").ghost().small().label(t("格式化 JSON")).tooltip(t("可以写 // 和 /* */ 注释，发送时会去掉")).on_click(cx.listener(|this, _, window, cx| this.format_body(window, cx))))
+            bar.suffix(self.type_picker(cx))
         });
         let editor = |state, label: SharedString| Editor::new(state).font(self.code_font(cx)).appearance(false).h_full().aria_label(label);
         let content = match self.req_tab {
@@ -284,7 +292,41 @@ impl Roundtrip {
                     .child(h_flex().p_2().border_t_1().border_color(cx.theme().border).child(Button::new("send-message").outline().small().label(t("发送消息")).disabled(!connected).on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)))))
                     .into_any_element()
             }
-            ReqTab::Body => editor(&self.body, t("请求体")).into_any_element(),
+            ReqTab::Body => {
+                // 鼠标移到请求体上才显示
+                let format = self.json_body(cx).then(|| {
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_4()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().background)
+                        .invisible()
+                        .group_hover("body", |e| e.visible())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(Button::new("format-body").outline().small().icon(Glyph::WandSparkles).tooltip(t("格式化 JSON，写的注释会保留，发送时去掉")).on_click(cx.listener(|this, _, window, cx| this.format_body(window, cx))))
+                });
+                let fault = self.fault.as_ref().map(|fault| {
+                    let red = cx.theme().red;
+                    h_flex()
+                        .id("body-fault")
+                        .px_3()
+                        .py(px(6.))
+                        .gap_2()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .bg(red.opacity(0.08))
+                        .hover(|e| e.bg(red.opacity(0.14)))
+                        .child(Icon::new(IconName::CircleX).size_4().text_color(red))
+                        .child(div().flex_1().min_w_0().truncate().child(tf("第 {} 行：{}", &[&fault.line.to_string(), &t(fault.reason)])))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_fault(window, cx)))
+                });
+                v_flex()
+                    .size_full()
+                    .child(div().group("body").relative().flex_1().min_h_0().child(editor(&self.body, t("请求体"))).children(format))
+                    .children(fault)
+                    .into_any_element()
+            }
             ReqTab::Source => v_flex()
                 .size_full()
                 .child(
@@ -307,6 +349,95 @@ impl Roundtrip {
 
     pub fn code_font(&self, cx: &App) -> Font {
         Font { family: cx.theme().mono_font_family.clone(), ..crate::theme::font(&self.settings.code, true, self.settings.ligatures, &self.fonts) }
+    }
+
+    /// 正在用的 Content-Type，不含 charset 之类的参数。
+    fn content_type(&self, cx: &App) -> Option<String> {
+        let row = self.headers.iter().find(|r| r.on && is_type(r, cx))?;
+        Some(row.value.read(cx).value().split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+    }
+
+    /// 选择 Content-Type，改的就是请求头里的那一行。
+    fn type_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = self.content_type(cx).unwrap_or_default();
+        let mut items: Vec<SharedString> = TYPES.iter().map(|o| t(o.0)).collect();
+        let current = TYPES.iter().position(|o| o.1 == kind).unwrap_or_else(|| {
+            items.push(kind.into());
+            TYPES.len()
+        });
+        picker("content-type", Some((Glyph::FileText, "Content-Type".into())), None, items, current, cx, move |this, ix, window, cx| {
+            if ix != current && ix < TYPES.len() {
+                this.set_type(TYPES[ix].1, window, cx);
+            }
+        })
+    }
+
+    fn set_type(&mut self, kind: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        // 原来的那一行只停用，不删除
+        let at = self.headers.iter().position(|r| r.on && is_type(r, cx)).or_else(|| self.headers.iter().position(|r| is_type(r, cx)));
+        for row in &mut self.headers {
+            if is_type(row, cx) {
+                row.on = false;
+            }
+        }
+        match at {
+            _ if kind.is_empty() => {}
+            Some(at) => {
+                let row = &mut self.headers[at];
+                row.on = true;
+                row.value.update(cx, |s, cx| s.set_value(kind, window, cx));
+            }
+            None => {
+                let row = self.row(&Pair::new("Content-Type", kind), window, cx);
+                self.headers.push(row);
+            }
+        }
+        self.touch(cx);
+    }
+
+    /// 请求体是不是 JSON：先看 Content-Type，没有设置就看开头。
+    fn json_body(&self, cx: &App) -> bool {
+        if self.endpoint().is_none_or(|e| e.protocol != Protocol::Http) {
+            return false;
+        }
+        match self.content_type(cx) {
+            Some(kind) if !kind.is_empty() => kind.ends_with("/json") || kind.ends_with("+json"),
+            _ => {
+                let mut head = self.body.read(cx).text().chars().skip_while(|c| c.is_whitespace());
+                match (head.next(), head.next()) {
+                    (Some('{'), next) => next != Some('{'),
+                    (Some('['), _) | (Some('/'), Some('/' | '*')) => true,
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// 检查请求体的 JSON，在编辑器里标出写错的地方。
+    pub fn check_body(&mut self, cx: &mut Context<Self>) {
+        self.fault = if self.json_body(cx) { json_fault(&self.body.read(cx).value()) } else { None };
+        let found = self.fault.as_ref().map(|f| (f.range.clone(), t(f.reason)));
+        self.body.update(cx, |s, cx| {
+            let text = s.text().clone();
+            let mark = found.map(|(range, reason)| Diagnostic::new(text.offset_to_position(range.start)..text.offset_to_position(range.end), reason).with_severity(DiagnosticSeverity::Error));
+            if let Some(marks) = s.diagnostics_mut() {
+                marks.reset(&text);
+                marks.extend(mark);
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 把光标移到写错的地方。
+    fn show_fault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 可能刚改过，位置要重新算
+        self.check_body(cx);
+        let Some(start) = self.fault.as_ref().map(|f| f.range.start) else { return };
+        self.body.update(cx, |s, cx| {
+            let at = s.text().offset_to_position(start);
+            s.set_cursor_position(at, window, cx);
+        });
     }
 
     fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {

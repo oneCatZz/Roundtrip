@@ -198,6 +198,8 @@ pub struct Roundtrip {
 
     next: usize,
     warned: bool,
+    /// 请求体里 JSON 写错的地方。
+    pub fault: Option<model::Fault>,
     autosave: Option<Task<()>>,
     row_events: Vec<Subscription>,
     env_events: Vec<Subscription>,
@@ -327,6 +329,7 @@ impl Roundtrip {
             prefs,
             next: 0,
             warned: false,
+            fault: None,
             autosave: None,
             row_events: vec![],
             env_events: vec![],
@@ -441,6 +444,7 @@ impl Roundtrip {
         self.settings.open = self.open.iter().map(path).filter(|p| !p.is_empty()).collect();
         self.settings.current = id.as_ref().map(path).unwrap_or_default();
         let result = result.and(self.settings.save());
+        self.check_body(cx);
         cx.defer(move |cx| {
             // 自动保存没有窗口上下文，借活动窗口来提示
             if let (Err(error), Some(window)) = (result, cx.active_window()) {
@@ -519,6 +523,7 @@ impl Roundtrip {
         }
         self.show_response(window, cx);
         self.mark_tree(cx);
+        self.check_body(cx);
         cx.notify();
     }
 

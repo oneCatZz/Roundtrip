@@ -146,7 +146,7 @@ impl Roundtrip {
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
                 .children(counter.map(|counter| div().flex_shrink_0().child(counter)))
                 .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
-                .child(picker("env", Some(t("当前环境")), None, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
+                .child(picker("env", Some((Glyph::Braces, t("当前环境"))), None, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
         )
     }
 
@@ -488,11 +488,11 @@ pub fn page_head(title: SharedString, hint: impl IntoElement, cx: &App) -> Div {
     h_flex().px_6().pt_5().pb_4().gap_3().flex_shrink_0().child(v_flex().flex_1().min_w_0().child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_color(cx.theme().muted_foreground).child(hint)))
 }
 
-/// 下拉选择：显示当前项，选中后回调。
-pub fn picker(id: impl Into<ElementId>, tip: Option<SharedString>, tint: Option<Hsla>, items: Vec<SharedString>, current: usize, cx: &mut Context<Roundtrip>, pick: impl Fn(&mut Roundtrip, usize, &mut Window, &mut Context<Roundtrip>) + 'static) -> impl IntoElement {
+/// 下拉选择：显示当前项，选中后回调；`tip` 是图标和悬停提示。
+pub fn picker(id: impl Into<ElementId>, tip: Option<(Glyph, SharedString)>, tint: Option<Hsla>, items: Vec<SharedString>, current: usize, cx: &mut Context<Roundtrip>, pick: impl Fn(&mut Roundtrip, usize, &mut Window, &mut Context<Roundtrip>) + 'static) -> impl IntoElement {
     let view = cx.entity();
     let pick = Rc::new(pick);
-    Button::new(id).ghost().small().label(items.get(current).cloned().unwrap_or_default()).dropdown_caret(true).when_some(tip, |b, tip| b.tooltip(tip)).when_some(tint, |b, tint| b.text_color(tint)).dropdown_menu(move |menu, _, _| {
+    Button::new(id).ghost().small().label(items.get(current).cloned().unwrap_or_default()).dropdown_caret(true).when_some(tip, |b, (icon, tip)| b.icon(icon).tooltip(tip)).when_some(tint, |b, tint| b.text_color(tint)).dropdown_menu(move |menu, _, _| {
         items.iter().enumerate().fold(menu, |menu, (ix, label)| {
             let (view, pick) = (view.clone(), pick.clone());
             menu.item(PopupMenuItem::new(label.clone()).checked(ix == current).on_click(move |_, window, cx| view.update(cx, |this, cx| pick(this, ix, window, cx))))

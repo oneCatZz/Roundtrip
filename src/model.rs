@@ -251,6 +251,85 @@ fn check_json(text: &str) -> Result<(), usize> {
     serde_json::from_str::<serde::de::IgnoredAny>(&plain).map(|_| ()).map_err(|e| e.line().max(1))
 }
 
+/// JSON 写错的位置（字节）、所在的行和原因。
+pub struct Fault {
+    pub range: std::ops::Range<usize>,
+    pub line: usize,
+    pub reason: &'static str,
+}
+
+/// 按发送时的样子检查 JSON，返回第一处错误。注释和 `{{变量}}` 不算错，没有内容也不算。
+pub fn json_fault(text: &str) -> Option<Fault> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let list = pieces(text);
+    let commented = list.iter().any(|p| is_comment(p));
+    // 每一段在检查用的文本和原文里的起点，用来把出错位置换算回原文
+    let (mut plain, mut starts, mut from) = (String::new(), vec![], 0);
+    for (ix, &piece) in list.iter().enumerate() {
+        starts.push((plain.len(), from));
+        from += piece.len();
+        if is_comment(piece) {
+            plain.push(' ');
+            plain.extend(piece.matches('\n'));
+        } else if variable(piece).is_some() {
+            plain.push('0');
+        } else if piece != "," || !commented || !closes(&list[ix + 1..]) {
+            // 有注释时发送会顺带去掉多余的逗号，没有注释就原样发出
+            plain.push_str(piece);
+        }
+    }
+    let error = serde_json::from_str::<serde::de::IgnoredAny>(&plain).err()?;
+    let message = error.to_string();
+    let has = |part: &str| message.contains(part);
+    let ended = has("EOF");
+    let mut at = if ended {
+        text.len()
+    } else {
+        let above: usize = plain.split_inclusive('\n').take(error.line().saturating_sub(1)).map(str::len).sum();
+        let hit = above + error.column().saturating_sub(1);
+        let ix = starts.partition_point(|(start, _)| *start <= hit).max(1) - 1;
+        starts[ix].1 + (hit - starts[ix].0).min(list[ix].len() - 1)
+    };
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    // 落在空白或结尾上时，标出前面最近的一个字
+    if text[at..].chars().next().is_none_or(char::is_whitespace) {
+        at = text[..at].trim_end().char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+    let rest = &text[at..];
+    let first = rest.chars().next()?;
+    let reason = if ended {
+        "没有写完，少了收尾的括号或引号"
+    } else if "，：；“”‘’｛｝【】".contains(first) {
+        "这里是中文标点，要换成英文的"
+    } else if matches!(first, '}' | ']') && text[..at].trim_end().ends_with(',') {
+        "括号前面多了一个逗号"
+    } else if has("key must be") {
+        "名称要用双引号括起来"
+    } else if has("expected `:`") {
+        "名称后面少了冒号"
+    } else if has("expected `,`") {
+        "前面少了逗号，或者括号没有配对"
+    } else if has("expected value") || has("expected ident") {
+        "这里要填一个值，文字要用双引号括起来"
+    } else if has("control character") {
+        "字符串少了结尾的引号，或者里面有换行"
+    } else if has("escape") || has("unicode") {
+        "反斜杠后面的写法不对"
+    } else if has("number") {
+        "数字的写法不对"
+    } else if has("trailing characters") {
+        "前面已经是完整的 JSON，这里多了内容"
+    } else {
+        "这里不是有效的 JSON"
+    };
+    let word = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+    Some(Fault { range: at..at + word.max(first.len_utf8()), line: text[..at].matches('\n').count() + 1, reason })
+}
+
 /// 带注释的 JSON 去掉注释后的样子。没有注释，或者去掉以后也不是 JSON，返回 None，内容照原样用。
 pub fn without_comments(text: &str) -> Option<String> {
     let list = pieces(text);
