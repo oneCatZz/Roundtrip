@@ -307,7 +307,7 @@ impl Roundtrip {
                         .child(Button::new("format-body").outline().small().icon(Glyph::WandSparkles).tooltip(t("格式化 JSON，写的注释会保留，发送时去掉")).on_click(cx.listener(|this, _, window, cx| this.format_body(window, cx))))
                 });
                 let fault = self.fault.as_ref().map(|fault| {
-                    let red = cx.theme().red;
+                    let tone = cx.theme().red;
                     h_flex()
                         .id("body-fault")
                         .px_3()
@@ -315,9 +315,9 @@ impl Roundtrip {
                         .gap_2()
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .bg(red.opacity(0.08))
-                        .hover(|e| e.bg(red.opacity(0.14)))
-                        .child(Icon::new(IconName::CircleX).size_4().text_color(red))
+                        .bg(tone.opacity(0.08))
+                        .hover(|e| e.bg(tone.opacity(0.14)))
+                        .child(Icon::new(IconName::CircleX).size_4().text_color(tone))
                         .child(div().flex_1().min_w_0().truncate().child(tf("第 {} 行：{}", &[&fault.line.to_string(), &t(fault.reason)])))
                         .on_click(cx.listener(|this, _, window, cx| this.show_fault(window, cx)))
                 });
