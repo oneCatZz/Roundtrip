@@ -11,9 +11,12 @@ use std::cell::{Cell, OnceCell};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        },
         UI::{
-            Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
+            Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
             WindowsAndMessaging::*,
         },
     },
@@ -32,7 +35,8 @@ const MENU: u32 = WM_APP + 5;
 struct Tray {
     window: HWND,
     main: HWND,
-    icon: HICON,
+    black: HICON,
+    white: HICON,
     /// 资源管理器重启后会广播这条消息，要重新添加图标。
     restarted: u32,
     shown: Cell<bool>,
@@ -91,7 +95,8 @@ fn create(main: HWND, quit: UnboundedSender<()>) -> windows::core::Result<Tray> 
         Ok(Tray {
             window: CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("Roundtrip"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(instance), None)?,
             main,
-            icon: CreateIconFromResourceEx(include_bytes!("../assets/tray.png"), true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)?,
+            black: CreateIconFromResourceEx(include_bytes!("../assets/tray.png"), true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)?,
+            white: CreateIconFromResourceEx(include_bytes!("../assets/tray-white.png"), true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR)?,
             restarted: RegisterWindowMessageW(w!("TaskbarCreated")),
             shown: Cell::new(false),
             quit,
@@ -118,6 +123,24 @@ fn post(window: HWND, message: u32) -> bool {
     unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)).is_ok() }
 }
 
+// 任务栏跟随 Windows 系统模式，应用主题可以单独设置。
+fn light_taskbar() -> bool {
+    let mut light = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && light != 0
+}
+
 impl Tray {
     fn data(&self) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
@@ -126,7 +149,7 @@ impl Tray {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: NOTIFY,
-            hIcon: self.icon,
+            hIcon: if light_taskbar() { self.black } else { self.white },
             ..Default::default()
         };
         for (to, from) in data.szTip.iter_mut().zip("Roundtrip".encode_utf16()) {
@@ -181,6 +204,10 @@ unsafe extern "system" fn handle_message(window: HWND, message: u32, w: WPARAM, 
     if let Some(tray) = tray() {
         match message {
             ADD => tray.add(),
+            WM_SETTINGCHANGE | WM_THEMECHANGED if tray.shown.get() => unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &tray.data());
+                return DefWindowProcW(window, message, w, l);
+            },
             _ if message == tray.restarted => tray.add(),
             NOTIFY => match l.0 as u32 {
                 WM_LBUTTONUP => _ = post(window, OPEN),

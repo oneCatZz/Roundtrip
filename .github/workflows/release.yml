@@ -109,7 +109,8 @@ jobs:
           fi
           cargo build --release --locked --target ${{ matrix.target }}
           app=stage/Roundtrip.app/Contents
-          mkdir -p $app/MacOS
+          mkdir -p $app/MacOS $app/Resources
+          cp assets/Roundtrip.icns $app/Resources/
           cp target/${{ matrix.target }}/release/roundtrip $app/MacOS/
           sed "s/__VERSION__/$VERSION/" assets/Info.plist > $app/Info.plist
           codesign --force --sign "${MACOS_SIGNING_IDENTITY:--}" stage/Roundtrip.app

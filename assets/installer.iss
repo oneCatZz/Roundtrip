@@ -13,6 +13,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 ShowLanguageDialog=auto
 UninstallDisplayIcon={app}\Roundtrip.exe
+SetupIconFile=Roundtrip.ico
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
