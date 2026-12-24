@@ -44,6 +44,11 @@ fn split_query(url: &str) -> (String, Vec<Pair>) {
 }
 
 fn decode(text: &str) -> String {
+    percent(&text.replace('+', " "))
+}
+
+/// 还原 `%E4%B8%AD` 这样的编码；还原出来不是 UTF-8 就保留原文。
+pub fn percent(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -55,7 +60,7 @@ fn decode(text: &str) -> String {
                 i += 3;
             }
             None => {
-                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                out.push(bytes[i]);
                 i += 1;
             }
         }

@@ -16,6 +16,7 @@ use gpui_kit::{
         input::{Editor, EditorState, Input, InputState},
         list::ListItem,
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        notification::{Notification, NotificationType},
         tab::{Tab, TabBar},
         tree::tree,
         *,
@@ -23,16 +24,16 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 impl Render for Roundtrip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (shell, text) = (theme.sidebar, theme.foreground);
         // 字体名用主题解析过的：系统字体在那里已经换成真实的名字
         let font = Font { family: theme.font_family.clone(), ..theme::font(&self.settings.ui, false, true, &self.fonts) };
         let content = match self.page {
-            Page::Request if self.current.is_some() => self.request_page(cx).into_any_element(),
+            Page::Request if self.current.is_some() => self.request_page(window, cx).into_any_element(),
             Page::Request => {
                 let content = self.nothing_open(cx).into_any_element();
                 self.sheet(content, cx).into_any_element()
@@ -86,7 +87,7 @@ impl Roundtrip {
     }
 
     fn nothing_open(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        empty(t("没有打开的请求"), tf("从左侧选一个、新建，或者按 {} 粘贴 cURL 命令。", &[if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }]), cx)
+        scene(Some(Route::Idle), t("没有打开的请求"), tf("从左侧选一个、新建，或者按 {} 粘贴 cURL 命令。", &[if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }]), cx)
             .child(Button::new("empty-new").primary().mt_3().label(t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx))))
     }
 
@@ -107,6 +108,22 @@ impl Roundtrip {
             )
         });
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
+        // 标签多了会滚出去，用“第几个 / 总数”提示，点开能看到全部
+        let counter = (self.open.len() > 1).then(|| {
+            let at = selected.map_or("-".into(), |at| (at + 1).to_string());
+            let names: Vec<(usize, String)> = self.open.iter().filter_map(|&id| self.ws.get(id).map(|e| (id, format!("{}  {}", e.badge(), e.name)))).collect();
+            let (view, keep) = (cx.entity(), self.current);
+            Button::new("tab-count").ghost().small().label(format!("{at}/{}", self.open.len())).dropdown_caret(true).tooltip(t("打开的标签")).dropdown_menu(move |menu, _, _| {
+                let menu = names.iter().fold(menu.scrollable(true).max_h(px(420.)).max_w(px(460.)), |menu, (id, name)| {
+                    let (id, view) = (*id, view.clone());
+                    menu.item(PopupMenuItem::new(name.clone()).checked(keep == Some(id)).on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx))))
+                });
+                let (others, all) = (view.clone(), view.clone());
+                menu.separator()
+                    .item(PopupMenuItem::new(t("关闭其他标签")).on_click(move |_, window, cx| others.update(cx, |this, cx| this.close_tabs(keep, window, cx))))
+                    .item(PopupMenuItem::new(t("关闭全部标签")).on_click(move |_, window, cx| all.update(cx, |this, cx| this.close_tabs(None, window, cx))))
+            })
+        });
         // 不要整条灰底，只让当前标签浮起来
         let bar = TabBar::new("open-requests").segmented().bg(cx.theme().transparent).max_w_full().max_width(px(240.)).track_scroll(&self.tab_scroll).on_click(cx.listener(|this, at: &usize, window, cx| {
             if let Some(&id) = this.open.get(*at) {
@@ -127,6 +144,7 @@ impl Roundtrip {
                     this.touch(cx);
                 }))))
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
+                .children(counter.map(|counter| div().flex_shrink_0().child(counter)))
                 .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
                 .child(picker("env", Some(t("当前环境")), None, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
         )
@@ -135,6 +153,7 @@ impl Roundtrip {
     fn side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str, page: Page, icon: Glyph, label: SharedString, cx: &mut Context<Self>| {
             let active = self.page == page;
+            let accent = theme::accent(cx.theme());
             h_flex()
                 .id(id)
                 .role(Role::Button)
@@ -145,8 +164,8 @@ impl Roundtrip {
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
                 .hover(|e| e.bg(cx.theme().accent))
-                .when(active, |e| e.bg(cx.theme().sidebar_accent).font_weight(FontWeight::SEMIBOLD))
-                .child(Icon::new(icon).size_4().text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground }))
+                .when(active, |e| e.bg(accent.opacity(0.12)).font_weight(FontWeight::SEMIBOLD))
+                .child(Icon::new(icon).size_4().text_color(if active { accent } else { cx.theme().muted_foreground }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
         };
@@ -240,8 +259,8 @@ impl Roundtrip {
             let label = badge(endpoint.badge(), cx);
             let view = view.clone();
             row.text_size(px(size))
-                .when(active, |item| item.bg(cx.theme().sidebar_accent))
-                .child(h_flex().gap_2().child(div().w(px(46.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
+                .when(active, |item| item.bg(theme::accent(cx.theme()).opacity(0.12)))
+                .child(h_flex().gap_2().child(div().w(px(50.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx)))
         })
         .context_menu(move |_, entry, menu, _, cx| match entry.item().id.parse() {
@@ -423,8 +442,7 @@ impl Roundtrip {
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| match import::parse(&text.read(cx).value()) {
                     Ok(list) => {
                         window.close_dialog(cx);
-                        let count = view.update(cx, |this, cx| this.add_all(list, window, cx));
-                        window.push_notification(tf("已导入 {} 个接口", &[&count.to_string()]), cx);
+                        view.update(cx, |this, cx| this.import_all(list, window, cx));
                     }
                     Err(message) => {
                         error.set(Some(tr(&message)));
@@ -442,7 +460,7 @@ impl Roundtrip {
                         .gap_2()
                         .child(div().text_color(cx.theme().muted_foreground).child(t("粘贴 cURL 命令、Postman 集合或 OpenAPI（JSON / YAML），会自动识别。")))
                         .child(div().h(px(240.)).border_1().border_color(cx.theme().border).rounded(cx.theme().radius).overflow_hidden().child(Editor::new(&text).appearance(false).h_full().aria_label(t("要导入的内容"))))
-                        .children(message.map(|m| div().text_color(cx.theme().red).child(m))),
+                        .children(message.map(|m| div().px_3().py_2().rounded(cx.theme().radius).bg(cx.theme().red.opacity(0.1)).text_color(cx.theme().red).child(m))),
                 )
                 .footer(
                     h_flex()
@@ -450,7 +468,7 @@ impl Roundtrip {
                         .child(Button::new("import-file").outline().label(t("选择文件")).on_click(choose))
                         .child(div().flex_1())
                         .child(cancel_button())
-                        .child(Button::new("import-run").primary().label(t("导入")).on_click(run)),
+                        .child(Button::new("import-run").primary().icon(Glyph::Import).label(t("导入")).on_click(run)),
                 )
         });
     }
@@ -485,7 +503,7 @@ pub fn picker(id: impl Into<ElementId>, tip: Option<SharedString>, tint: Option<
 /// 浮在底面上的面板。
 pub fn panel(cx: &App) -> Div {
     let theme = cx.theme();
-    div().bg(theme.background).border_1().border_color(theme.border).rounded(theme.radius_lg).shadow_xs().overflow_hidden()
+    div().bg(theme.background).border_1().border_color(theme.border).rounded(theme.radius_lg).shadow_sm().overflow_hidden()
 }
 
 pub fn header(cx: &App) -> Div {
@@ -493,7 +511,38 @@ pub fn header(cx: &App) -> Div {
 }
 
 pub fn empty(title: SharedString, hint: impl Into<SharedString>, cx: &App) -> Div {
-    v_flex().size_full().items_center().justify_center().gap_1().px_6().child(div().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().max_w(px(420.)).text_color(cx.theme().muted_foreground).text_center().child(hint.into()))
+    scene(None, title, hint, cx)
+}
+
+#[derive(Clone, Copy)]
+pub enum Route {
+    Idle,
+    Moving,
+    Broken,
+}
+
+/// 一去一回的小图：左边是本机，右边是服务端。
+fn route(state: Route, cx: &App) -> Div {
+    let theme = cx.theme();
+    let accent = theme::accent(theme);
+    let far = if matches!(state, Route::Broken) { theme.red } else { accent };
+    let end = |color: Hsla| div().absolute().top_0().size(px(14.)).rounded_full().border_2().border_color(color).bg(color.opacity(0.15));
+    let track = |left: f32, width: f32, color: Hsla| div().absolute().top(px(6.)).left(px(left)).w(px(width)).h(px(2.)).rounded_full().bg(color.opacity(0.3));
+    let base = div().relative().w(px(140.)).h(px(14.)).mb_3().child(end(accent).left_0()).child(end(far).right_0());
+    match state {
+        Route::Idle => base.child(track(20., 100., accent)),
+        Route::Broken => base.child(track(20., 38., accent)).child(track(82., 38., far)),
+        Route::Moving => base.child(track(20., 100., accent)).child(
+            div().absolute().top(px(3.)).size(px(8.)).rounded_full().bg(accent).with_animation("route", Animation::new(Duration::from_millis(1800)).repeat(), |dot, t| {
+                dot.left(px(20. + 92. * ease_in_out(if t < 0.5 { t * 2. } else { 2. - t * 2. })))
+            }),
+        ),
+    }
+}
+
+/// 空白页：可以带一张往返的小图。
+pub fn scene(state: Option<Route>, title: SharedString, hint: impl Into<SharedString>, cx: &App) -> Div {
+    v_flex().size_full().items_center().justify_center().gap_1().px_6().children(state.map(|state| route(state, cx))).child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().max_w(px(420.)).text_color(cx.theme().muted_foreground).text_center().child(hint.into()))
 }
 
 pub fn badge_color(badge: &str, cx: &App) -> Hsla {
@@ -508,7 +557,35 @@ pub fn badge_color(badge: &str, cx: &App) -> Hsla {
 }
 
 pub fn badge(badge: &str, cx: &App) -> Div {
-    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).text_color(badge_color(badge, cx)).child(badge.to_string())
+    let tone = badge_color(badge, cx);
+    div().px(px(5.)).rounded(px(5.)).bg(tone.opacity(0.12)).text_center().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).text_color(tone).child(badge.to_string())
+}
+
+/// 发送的快捷键，给提示文字用。
+pub fn send_keys() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }
+}
+
+/// 右下角的提示。
+pub fn toast(kind: NotificationType, title: impl Into<SharedString>) -> Notification {
+    toast_with(kind, title, None)
+}
+
+/// 带第二行说明的提示。
+pub fn toast_with(kind: NotificationType, title: impl Into<SharedString>, detail: Option<SharedString>) -> Notification {
+    let title = title.into();
+    Notification::new().content(move |_, _, cx| {
+        let theme = cx.theme();
+        let (icon, tone) = match kind {
+            NotificationType::Info => (IconName::Info, theme::accent(theme)),
+            NotificationType::Success => (IconName::CircleCheck, theme.green),
+            NotificationType::Warning => (IconName::TriangleAlert, theme.yellow),
+            NotificationType::Error => (IconName::CircleX, theme.red),
+        };
+        let mark = h_flex().size(px(32.)).flex_shrink_0().justify_center().rounded_full().bg(tone.opacity(0.14)).child(Icon::new(icon).size_4().text_color(tone));
+        let detail = detail.clone().map(|detail| div().text_color(theme.muted_foreground).child(detail));
+        h_flex().text_sm().gap_3().child(mark).child(v_flex().flex_1().min_w_0().gap(px(2.)).child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone())).children(detail)).into_any_element()
+    })
 }
 
 pub fn status_color(status: u16, cx: &App) -> Hsla {

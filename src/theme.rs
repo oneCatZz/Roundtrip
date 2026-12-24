@@ -101,6 +101,12 @@ fn parse(config: Value) -> ThemeConfig {
     serde_json::from_value(config).expect("主题字段有误")
 }
 
+/// 点缀用的颜色：主色够鲜艳就用主色，黑白灰的配色改用链接色或蓝色。
+pub fn accent(theme: &Theme) -> Hsla {
+    let vivid = |c: &Hsla| c.s * (1. - (2. * c.l - 1.).abs()) > 0.25;
+    [theme.primary, theme.link].into_iter().find(vivid).unwrap_or(theme.blue)
+}
+
 pub fn hex(text: &str) -> Hsla {
     Rgba::try_from(text).map(Hsla::from).unwrap_or(gpui_kit::black())
 }
@@ -180,7 +186,7 @@ pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
         (config.font_size, config.mono_font_size) = (Some(settings.ui.size / 0.875), Some(settings.code.size));
         config.font_family = Some(font(&settings.ui, false, true, installed).family);
         config.mono_font_family = Some(font(&settings.code, true, true, installed).family);
-        (config.radius, config.radius_lg) = (Some(7), Some(9));
+        (config.radius, config.radius_lg) = (Some(8), Some(12));
         Rc::new(config)
     };
     let (light, dark) = (build(&settings.light, false), build(&settings.dark, true));

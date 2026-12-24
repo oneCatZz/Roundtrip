@@ -6,9 +6,11 @@ use crate::{
     i18n::{t, tf},
     import,
     model::{Assert, AuthKind, Op, Pair, Protocol},
-    shell::{badge, badge_color, millis, panel, picker, status_color},
+    shell::{badge, badge_color, millis, panel, picker, send_keys, status_color, toast},
+    theme,
 };
 use gpui_kit::{
+    assets::IconName as Glyph,
     base::{ResizeHandleRenderer, h_resizable},
     component::{
         button::{Button, ButtonVariants as _},
@@ -16,6 +18,7 @@ use gpui_kit::{
         input::{Editor, Input},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::resizable_panel,
+        spinner::Spinner,
         tab::TabBar,
         *,
     },
@@ -35,7 +38,7 @@ pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
 }
 
 impl Roundtrip {
-    pub fn request_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn request_page(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let split = |e: Div| e.size_full();
         v_flex()
             .flex_1()
@@ -43,7 +46,7 @@ impl Roundtrip {
             .p_2()
             .pt(px(1.))
             .when(self.settings.sidebar, |e| e.pl_0())
-            .child(self.address(cx))
+            .child(self.address(window, cx))
             .child(self.preview(cx))
             .children(self.trip(cx))
             .child(
@@ -56,7 +59,7 @@ impl Roundtrip {
             )
     }
 
-    fn address(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn address(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.current.unwrap_or_default();
         let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
         let mono = cx.theme().mono_font_family.clone();
@@ -64,35 +67,43 @@ impl Roundtrip {
         let label = self.send_label(id);
         let method = if protocol == Protocol::Http {
             let at = METHODS.iter().position(|m| *m == self.method).unwrap_or(0);
-            let button = picker("method", None, Some(badge_color(&self.method, cx)), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
+            let tone = badge_color(&self.method, cx);
+            let button = picker("method", None, Some(tone), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
                 this.method = METHODS[ix].into();
                 this.touch(cx);
             });
             let button = button.into_any_element();
-            div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(button)
+            div().rounded(cx.theme().radius).bg(tone.opacity(0.12)).font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(button)
         } else {
             div().px_3().child(badge(self.endpoint().map_or("", |e| e.badge()), cx))
         };
         let view = cx.entity();
         let importer = view.clone();
         let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| Self::endpoint_menu(&view, id, menu));
+        let (accent, primary) = (theme::accent(cx.theme()), cx.theme().primary);
+        let editing = self.url.focus_handle(cx).is_focused(window);
+        let send = Button::new("send").h(px(34.)).min_w(px(92.)).label(label.clone()).tooltip(format!("{label}  {}", send_keys()));
+        let send = if sending {
+            send.outline().icon(Spinner::new())
+        } else if live {
+            send.outline().icon(Glyph::Unplug)
+        } else {
+            let icon = if protocol.is_live() { Glyph::Plug } else { Glyph::Send };
+            // 投影用按钮自己的颜色，看起来是浮起来的
+            send.primary().icon(icon).shadow(vec![BoxShadow::new(px(0.), px(2.), primary.opacity(0.35)).blur_radius(px(8.))])
+        };
         panel(cx)
+            .when(editing, |e| e.border_color(accent))
             .flex()
             .items_center()
-            .h(px(46.))
+            .h(px(50.))
             .flex_shrink_0()
-            .px(px(6.))
+            .px(px(7.))
             .gap_1()
             .child(method)
             .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
             .child(more)
-            .child(
-                Button::new("send")
-                    .map(|b| if sending || live { b.outline() } else { b.primary() })
-                    .label(label)
-                    .min_w(px(76.))
-                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            )
+            .child(send.on_click(cx.listener(|this, _, window, cx| this.send(window, cx))))
     }
 
     /// 是否正在发送、是否连着长连接。
@@ -181,20 +192,20 @@ impl Roundtrip {
         let Some(endpoint) = self.ws.get(id) else { return };
         match Self::build(endpoint, &self.vars()) {
             Ok(request) => self.copy(import::to_curl(&request), "已复制，变量已替换成当前环境的值", window, cx),
-            Err(message) => window.push_notification((notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
+            Err(message) => window.push_notification(toast(notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
         }
     }
 
     /// 往返条：平时不占位置，发送后才出现。
     fn trip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
-        let strip = |color: Hsla| div().h(px(5.)).rounded_full().bg(color);
+        let strip = |color: Hsla| div().h(px(6.)).rounded_full().bg(color);
         let row = h_flex().h(px(34.)).px_3().mb_2().flex_shrink_0().text_size(px(self.settings.ui.size - 1.)).text_color(theme.muted_foreground);
         let content = match self.exchanges.get(&self.current?)? {
             Exchange::Failed(_) => return None,
             Exchange::Sending { .. } => row.child(
                 strip(theme.sidebar_accent).w_full().relative().overflow_hidden().child(
-                    strip(theme.link).absolute().top_0().w(relative(0.18)).with_animation(
+                    strip(theme::accent(theme)).absolute().top_0().w(relative(0.18)).with_animation(
                         "travel",
                         Animation::new(Duration::from_millis(1800)).repeat(),
                         // 去程和回程
@@ -309,7 +320,7 @@ impl Roundtrip {
                 self.body.update(cx, |s, cx| s.replace_all(pretty, window, cx));
                 self.touch(cx);
             }
-            Err(line) => window.push_notification((notification::NotificationType::Warning, tf("第 {} 行附近不是有效的 JSON", &[&line.to_string()])), cx),
+            Err(line) => window.push_notification(toast(notification::NotificationType::Warning, tf("第 {} 行附近不是有效的 JSON", &[&line.to_string()])), cx),
         }
     }
 
@@ -317,7 +328,7 @@ impl Roundtrip {
         let vars = self.vars();
         let text = self.body.read(cx).value().to_string();
         if let Some(name) = crate::model::missing(&text, &vars) {
-            return window.push_notification((notification::NotificationType::Warning, tf("变量 {} 在当前环境里没有值", &[&format!("{{{{{name}}}}}")])), cx);
+            return window.push_notification(toast(notification::NotificationType::Warning, tf("变量 {} 在当前环境里没有值", &[&format!("{{{{{name}}}}}")])), cx);
         }
         if let Some(live) = self.current.and_then(|id| self.streams.get(&id)).and_then(|s| s.live.as_ref()) {
             live.send(crate::model::substitute(&text, &vars));
@@ -459,14 +470,14 @@ pub fn phase_color(phase: Phase, status: u16, cx: &App) -> Hsla {
     match phase {
         Phase::Wait => cx.theme().muted_foreground.opacity(0.35),
         Phase::Download => status_color(status, cx),
-        _ => cx.theme().link,
+        _ => theme::accent(cx.theme()),
     }
 }
 
 /// 两块面板之间只画一小段把手，不画贯穿的分隔线。
 fn grip() -> ResizeHandleRenderer {
     Rc::new(|handle, _, cx| {
-        let color = if handle.is_active() { cx.theme().link } else { cx.theme().sidebar_accent };
+        let color = if handle.is_active() { theme::accent(cx.theme()) } else { cx.theme().sidebar_accent };
         Some(div().absolute().top(relative(0.5)).mt(px(-18.)).h(px(36.)).w(px(3.)).left(px(2.)).rounded_full().bg(color).into_any_element())
     })
 }

@@ -25,7 +25,7 @@ use gpui_kit::{component::TitleBar, *};
 actions!([Quit]);
 
 // 组件自带的图标以外，这里用到的几个
-gpui_kit::assets::icon_assets!(ExtraIcons, [ArrowRightLeft, CheckCheck, Braces, RotateCcwClock, Import, Languages, Pencil, Download, PanelLeft, Search, Plus, Settings2, Play, Palette]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [ArrowRightLeft, CheckCheck, Braces, RotateCcwClock, Import, Languages, Pencil, Download, PanelLeft, Search, Plus, Settings2, Play, Palette, Send, Plug, Unplug]);
 
 struct AppAssets;
 

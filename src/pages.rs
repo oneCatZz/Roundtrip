@@ -4,7 +4,7 @@ use crate::{
     app::*,
     i18n::{t, tf, tr},
     model::{Vars, is_secret},
-    shell::{badge, millis, page_head},
+    shell::{badge, millis, page_head, toast},
     store::Env,
 };
 use gpui_kit::{
@@ -84,7 +84,7 @@ impl Roundtrip {
                         .gap_2()
                         .cursor_pointer()
                         .hover(|e| e.opacity(0.7))
-                        .child(div().w(px(46.)).child(badge(&label, cx)))
+                        .child(div().w(px(52.)).child(badge(&label, cx)))
                         .child(div().flex_1().min_w_0().truncate().child(name))
                         .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx))),
                 )
@@ -188,7 +188,7 @@ impl Roundtrip {
     fn save_env(&mut self, ix: Option<usize>, name: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let taken = self.ws.envs.iter().enumerate().any(|(i, e)| e.name == name && Some(i) != ix);
         if name.is_empty() || taken {
-            window.push_notification((notification::NotificationType::Warning, if taken { t("已经有同名的环境") } else { t("名称不能为空") }), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, if taken { t("已经有同名的环境") } else { t("名称不能为空") }), cx);
             return false;
         }
         match ix {

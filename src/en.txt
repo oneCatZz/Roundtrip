@@ -5,6 +5,9 @@
 输入地址，或粘贴 cURL=Enter a URL, or paste cURL
 变量名=Variable name
 关闭 {}=Close {}
+打开的标签=Open tabs
+关闭其他标签=Close other tabs
+关闭全部标签=Close all tabs
 请求=Requests
 测试=Tests
 环境变量=Environments
@@ -46,6 +49,7 @@
 删除“{}”？=Delete “{}”?
 对应的文件会一起删除，不能撤销。=Its file is deleted too. This can't be undone.
 已导入 {} 个接口=Imported {} requests
+放在“{}”分组=In folder “{}”
 粘贴 cURL 命令、Postman 集合或 OpenAPI（JSON / YAML），会自动识别。=Paste cURL, a Postman collection or OpenAPI (JSON / YAML). The format is detected.
 要导入的内容=Content to import
 选择文件=Choose file
@@ -122,7 +126,7 @@
 内容较长，只显示开头=Long content, only the beginning is shown
 保存到本地=Save to disk
 复制响应体=Copy body
-已保存到 {}=Saved to {}
+已保存，点击打开所在位置=Saved. Click to show it in its folder
 保存失败：{}=Could not save: {}
 还没有消息=No messages yet
 还没有事件=No events yet

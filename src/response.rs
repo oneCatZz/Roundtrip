@@ -4,9 +4,10 @@ use crate::{
     app::*,
     http::{Event, Response, Sent},
     i18n::{t, tf, tr},
+    import::percent,
     model::{Op, Protocol, plain},
     request::{phase_color, phase_name},
-    shell::{empty, header, millis, panel, status_color},
+    shell::{Route, empty, header, millis, panel, scene, send_keys, status_color, toast, toast_with},
 };
 use gpui_kit::{
     assets::IconName as Glyph,
@@ -167,12 +168,33 @@ pub fn views(response: &Response) -> &'static [BodyView] {
     }
 }
 
-/// 响应头里的文件名，只取最后一段，防止带路径。
+/// 响应头里的文件名。优先用能写中文的 `filename*`，还原编码后只取最后一段，防止带路径。
 fn file_name(response: &Response) -> Option<String> {
     let header = response.header("content-disposition")?;
-    let name = header.split(';').find_map(|p| p.trim().strip_prefix("filename="))?.trim_matches('"');
+    let (mut plain, mut coded, mut quoted) = (None, None, false);
+    // 引号里的分号是名字的一部分
+    let parts = header.split(|c: char| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    });
+    for part in parts {
+        let Some((key, value)) = part.split_once('=') else { continue };
+        let value = value.trim().trim_matches('"');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "filename" => plain = Some(value),
+            // 形如 UTF-8''%E4%B8%AD.doc
+            "filename*" => coded = Some(value.splitn(3, '\'').nth(2).unwrap_or(value)),
+            _ => {}
+        }
+    }
+    let name = percent(coded.or(plain)?);
     let name = name.rsplit(['/', '\\']).next()?;
-    (!name.is_empty()).then(|| crate::store::file_name(name))
+    // 太长的名字会被截断，扩展名要留住
+    let short = match name.rsplit_once('.') {
+        Some((stem, extension)) if name.chars().count() > 80 && extension.len() < 10 => format!("{}.{extension}", stem.chars().take(70).collect::<String>()),
+        _ => name.to_string(),
+    };
+    (!name.is_empty()).then(|| crate::store::file_name(&short))
 }
 
 impl Roundtrip {
@@ -229,12 +251,12 @@ impl Roundtrip {
             Some(Exchange::Done(outcome)) => outcome,
             Some(Exchange::Failed(message)) => {
                 let missing = message.starts_with("变量 ");
-                return frame.child(empty(t("请求失败"), tr(message), cx).when(missing, |e| {
+                return frame.child(scene(Some(Route::Broken), t("请求失败"), tr(message), cx).when(missing, |e| {
                     e.child(Button::new("fix-env").primary().mt_3().label(t("去设置环境变量")).on_click(cx.listener(|this, _, _, cx| this.go(Page::Envs, cx))))
                 }));
             }
-            Some(_) => return frame.child(empty(t("等待响应"), t("随时可以点“取消”。"), cx)),
-            None => return frame.child(empty(t("还没有响应"), tf("点“发送”，或按 {}", &[if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }]), cx)),
+            Some(_) => return frame.child(scene(Some(Route::Moving), t("等待响应"), t("随时可以点“取消”。"), cx)),
+            None => return frame.child(scene(Some(Route::Idle), t("还没有响应"), tf("点“发送”，或按 {}", &[send_keys()]), cx)),
         };
         let response = &outcome.response;
         let events = self.streams.contains_key(&id);
@@ -273,8 +295,16 @@ impl Roundtrip {
                     h_flex()
                         .gap_2()
                         .flex_shrink_0()
-                        .child(div().size(px(7.)).rounded_full().bg(color))
-                        .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", response.status, response.reason)))
+                        .child(
+                            h_flex()
+                                .px_2()
+                                .py(px(2.))
+                                .gap(px(6.))
+                                .rounded_full()
+                                .bg(color.opacity(0.12))
+                                .child(div().size(px(7.)).rounded_full().bg(color))
+                                .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", response.status, response.reason))),
+                        )
                         .when(!events, |e| e.child(div().text_color(muted).child(size_text(response.body.len())))),
                 ),
             )
@@ -365,8 +395,12 @@ impl Roundtrip {
             let Ok(Ok(Some(path))) = path.await else { return };
             let saved = std::fs::write(&path, &response.body);
             cx.update(|window, cx| match saved {
-                Ok(()) => window.push_notification(tf("已保存到 {}", &[&path.display().to_string()]), cx),
-                Err(e) => window.push_notification((notification::NotificationType::Error, tf("保存失败：{}", &[&e.to_string()])), cx),
+                Ok(()) => {
+                    let shown = path.display().to_string();
+                    let note = toast_with(notification::NotificationType::Success, t("已保存，点击打开所在位置"), Some(shown.into()));
+                    window.push_notification(note.on_click(move |_, _, cx| cx.reveal_path(&path)), cx)
+                }
+                Err(e) => window.push_notification(toast(notification::NotificationType::Error, tf("保存失败：{}", &[&e.to_string()])), cx),
             })
             .ok();
         })
@@ -401,7 +435,7 @@ impl Roundtrip {
         let title = if protocol == Protocol::Ws { t("消息") } else { t("事件") };
         let content = if messages.is_empty() {
             let (title, hint) = if protocol == Protocol::Ws { (t("还没有消息"), t("点“连接”后，收到的内容会按时间排在这里。")) } else { (t("还没有事件"), t("新收到的事件会排在这里。")) };
-            empty(title, hint, cx).into_any_element()
+            scene(Some(if waiting { Route::Moving } else { Route::Idle }), title, hint, cx).into_any_element()
         } else {
             v_flex().id("messages").size_full().overflow_y_scroll().track_scroll(&self.stream_scroll).children(messages.iter().map(|m| self.message(m, cx))).into_any_element()
         };

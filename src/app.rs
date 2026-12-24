@@ -6,6 +6,7 @@ use crate::{
     import,
     model::{self, Assert, Auth, AuthKind, Checked, Endpoint, Op, Pair, Protocol, Vars},
     settings::Prefs,
+    shell::{toast, toast_with},
     store::{Env, Settings, Workspace},
     theme,
 };
@@ -349,7 +350,7 @@ impl Roundtrip {
             self.ws.envs.push(Env::blank());
         }
         for (path, error) in &self.ws.broken {
-            window.push_notification((notification::NotificationType::Warning, tf("{} 读不懂，已跳过：{}", &[path, error])), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, tf("{} 读不懂，已跳过：{}", &[path, error])), cx);
         }
         let id_of = |path: &String| self.ws.endpoints.iter().find(|e| e.path == *path).map(|e| e.id);
         self.open = self.settings.open.iter().filter_map(id_of).collect();
@@ -365,11 +366,11 @@ impl Roundtrip {
     /// 出错就提示；钥匙串不可用只提示一次。
     pub fn report(&mut self, result: std::io::Result<()>, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = result {
-            window.push_notification((notification::NotificationType::Error, tf("保存失败：{}", &[&tr(&error.to_string())])), cx);
+            window.push_notification(toast(notification::NotificationType::Error, tf("保存失败：{}", &[&tr(&error.to_string())])), cx);
         }
         if self.ws.secrets.failed && !self.warned {
             self.warned = true;
-            window.push_notification((notification::NotificationType::Warning, t("系统钥匙串不可用，密钥只保留到这次退出")), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, t("系统钥匙串不可用，密钥只保留到这次退出")), cx);
         }
     }
 
@@ -443,7 +444,7 @@ impl Roundtrip {
         cx.defer(move |cx| {
             // 自动保存没有窗口上下文，借活动窗口来提示
             if let (Err(error), Some(window)) = (result, cx.active_window()) {
-                window.update(cx, |_, window, cx| window.push_notification((notification::NotificationType::Error, tf("保存失败：{}", &[&tr(&error.to_string())])), cx)).ok();
+                window.update(cx, |_, window, cx| window.push_notification(toast(notification::NotificationType::Error, tf("保存失败：{}", &[&tr(&error.to_string())])), cx)).ok();
             }
         });
     }
@@ -534,19 +535,29 @@ impl Roundtrip {
         }
         match import::parse(text) {
             Ok(list) => {
-                let count = self.add_all(list, window, cx);
-                window.push_notification(tf("已导入 {} 个接口", &[&count.to_string()]), cx);
+                self.import_all(list, window, cx);
             }
-            Err(error) => window.push_notification((notification::NotificationType::Warning, tr(&error)), cx),
+            Err(error) => window.push_notification(toast(notification::NotificationType::Warning, tr(&error)), cx),
         }
         true
+    }
+
+    /// 加入导入的接口，并提示加了什么、放在哪里。
+    pub fn import_all(&mut self, list: Vec<Endpoint>, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.add_all(list, window, cx);
+        let detail = self.endpoint().map(|e| match e.folder.split('/').next() {
+            Some(folder) if count > 1 && !folder.is_empty() => tf("放在“{}”分组", &[folder]),
+            _ => format!("{}  {}", e.badge(), e.name),
+        });
+        let title = tf("已导入 {} 个接口", &[&count.to_string()]);
+        window.push_notification(toast_with(notification::NotificationType::Success, title, detail.map(Into::into)), cx);
     }
 
     /// 导入剪贴板里的 cURL 命令。
     pub fn paste_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
         if !self.import_curl(&text, window, cx) {
-            window.push_notification((notification::NotificationType::Warning, t("剪贴板里不是 cURL 命令")), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, t("剪贴板里不是 cURL 命令")), cx);
         }
     }
 
@@ -582,6 +593,18 @@ impl Roundtrip {
             self.load(window, cx);
         }
         self.touch(cx);
+    }
+
+    /// 关掉其他标签；`keep` 为空就全部关掉。
+    pub fn close_tabs(&mut self, keep: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = keep {
+            self.select(id, window, cx);
+        }
+        for id in self.open.clone() {
+            if Some(id) != keep {
+                self.close(id, window, cx);
+            }
+        }
     }
 
     /// 加入一批接口并打开第一个，返回数量。
@@ -671,11 +694,11 @@ impl Roundtrip {
     pub fn add_var(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_var.read(cx).value().trim().to_string();
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
-            window.push_notification((notification::NotificationType::Warning, t("变量名只能用字母、数字、点、_ 和 -")), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, t("变量名只能用字母、数字、点、_ 和 -")), cx);
             return;
         }
         if self.env_rows.iter().any(|r| r.name == name) {
-            window.push_notification((notification::NotificationType::Warning, t("已经有同名的变量")), cx);
+            window.push_notification(toast(notification::NotificationType::Warning, t("已经有同名的变量")), cx);
             return;
         }
         // 填的值只给当前环境，其他环境先留空
@@ -881,7 +904,7 @@ impl Roundtrip {
 
     pub fn copy(&self, text: String, done: &'static str, window: &mut Window, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        window.push_notification(t(done), cx);
+        window.push_notification(toast(notification::NotificationType::Success, t(done)), cx);
     }
 
     // ---- 批量测试 ----
