@@ -1,0 +1,137 @@
+name: 打包
+
+# 推送 v0.1.0 这样的标签会打包并发布到 Releases；手动运行只打包，不发布。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          rustc --version
+
+      - name: 核对版本号
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::标签 $GITHUB_REF_NAME 和 Cargo.toml 里的 $version 不一致"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+
+      # 静态链接运行库，目标电脑不用另装 VC++ 运行时
+      - name: 编译（Windows）
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/roundtrip.exe "dist/Roundtrip-$VERSION-${{ matrix.name }}.exe"
+
+      - name: 启动检查（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem dist/*.exe).FullName
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 12
+          $app.Refresh()
+          if ($app.HasExited) { throw "程序启动后退出，代码 $($app.ExitCode)" }
+          if ($app.MainWindowHandle -eq 0) { throw "没有出现窗口" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+          New-Item -ItemType Directory shots | Out-Null
+          $bmp.Save("$PWD/shots/windows.png")
+          Stop-Process $app
+
+      - name: 编译并打包（macOS）
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          app=stage/Roundtrip.app/Contents
+          mkdir -p $app/MacOS
+          cp target/${{ matrix.target }}/release/roundtrip $app/MacOS/
+          sed "s/__VERSION__/$VERSION/" assets/Info.plist > $app/Info.plist
+          codesign --force --sign - stage/Roundtrip.app
+          ln -s /Applications stage/Applications
+          hdiutil create -volname Roundtrip -srcfolder stage -ov -format UDZO "dist/Roundtrip-$VERSION-${{ matrix.name }}.dmg"
+
+      - name: 启动检查（macOS）
+        if: matrix.name == 'macos-arm64'
+        run: |
+          stage/Roundtrip.app/Contents/MacOS/roundtrip & pid=$!
+          sleep 12
+          kill -0 $pid || { echo "::error::程序启动后退出"; exit 1; }
+          mkdir -p shots && screencapture -x shots/macos.png || true
+          kill $pid
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: shots/*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "[wm]*"
+          path: dist
+          merge-multiple: true
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'EOF'
+          - Windows：下载 `.exe`，直接运行，不用安装。
+          - Mac（M 系列芯片）：下载 `macos-arm64.dmg`；Intel 芯片下载 `macos-x64.dmg`。
+
+          安装包没有购买代码签名证书，系统第一次打开时会提示来源未知。
+          EOF
+          cd dist && sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "Roundtrip $GITHUB_REF_NAME" --notes-file ../notes.md --prerelease

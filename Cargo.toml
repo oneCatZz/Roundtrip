@@ -1,0 +1,23 @@
+[package]
+name = "roundtrip"
+version = "0.1.0"
+edition = "2024"
+description = "用 GPUI Kit 写的本地 API 客户端"
+
+[dependencies]
+gpui-kit = { version = "=1.1.0", features = ["tree-sitter"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[features]
+# 只用于自动截图和点击检查，发布时不要打开
+driver = ["gpui-kit/driver"]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
