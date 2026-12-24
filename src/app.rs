@@ -110,7 +110,7 @@ pub struct Message {
     pub raw: bool,
 }
 
-/// 一个长连接和它收到的内容；断开后内容还在。
+/// 一个长连接和它收到的内容；断开后内容还在。HTTP 请求只有响应是事件流时才有。
 #[derive(Default)]
 pub struct Stream {
     pub live: Option<Live>,
@@ -323,7 +323,7 @@ impl Roundtrip {
         let created = std::fs::create_dir_all(self.ws.root.join("collections"));
         self.report(created, window, cx);
         if self.ws.envs.is_empty() {
-            self.ws.envs.push(Env { name: t("默认").to_string(), vars: Vars::new() });
+            self.ws.envs.push(Env::blank());
         }
         for (path, error) in &self.ws.broken {
             window.push_notification((notification::NotificationType::Warning, tf("{} 读不懂，已跳过：{}", &[path, error])), cx);
@@ -702,7 +702,7 @@ impl Roundtrip {
                     request.headers.push(("Content-Type".into(), "application/json".into()));
                 }
             }
-            Protocol::Ws | Protocol::Sse => request.method = "GET".into(),
+            Protocol::Ws => request.method = "GET".into(),
         }
         Ok(request)
     }
@@ -714,24 +714,35 @@ impl Roundtrip {
         if endpoint.protocol.is_live() {
             return self.toggle_stream(id, &endpoint, window, cx);
         }
+        // 还在收事件流时再点一次就是断开，收到的内容留着
+        if self.disconnect(id) {
+            return cx.notify();
+        }
         // 发送中再点一次就是取消：丢掉任务，结果不再回到界面
         if matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. })) {
             self.exchanges.remove(&id);
             return cx.notify();
         }
+        self.streams.remove(&id);
         let work = self.execute(&endpoint, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             this.update_in(cx, |this, window, cx| {
-                let status = result.as_ref().map(|o| o.response.status).map_err(|_| ());
+                let status = result.as_ref().map(|(o, _)| o.response.status).map_err(|_| ());
                 this.history.insert(0, Visit { id, name: endpoint.name.clone(), result: status, at: clock("%H:%M") });
                 this.history.truncate(50);
                 // 等响应时标签已经关了，就不留内容
                 if this.open.contains(&id) {
-                    this.exchanges.insert(id, match result {
-                        Ok(outcome) => Exchange::Done(outcome),
+                    let exchange = match result {
+                        Ok((outcome, feed)) => {
+                            if let Some(feed) = feed {
+                                this.attach(id, |emit| http::follow(feed, emit), window, cx);
+                            }
+                            Exchange::Done(outcome)
+                        }
                         Err(message) => Exchange::Failed(message),
-                    });
+                    };
+                    this.exchanges.insert(id, exchange);
                 } else {
                     this.exchanges.remove(&id);
                 }
@@ -746,37 +757,50 @@ impl Roundtrip {
         cx.notify();
     }
 
-    /// 在后台发送并检查断言。
-    pub fn execute(&self, endpoint: &Endpoint, cx: &App) -> Task<Result<Outcome, String>> {
+    /// 在后台发送并检查断言。响应是事件流时不检查，连同还没读的连接一起返回。
+    pub fn execute(&self, endpoint: &Endpoint, cx: &App) -> Task<Result<(Outcome, Option<http::Feed>), String>> {
         let vars = self.vars();
         let request = Self::build(endpoint, &vars);
-        let (tls, asserts) = (self.tls.clone(), endpoint.asserts.clone());
+        let (tls, mut asserts) = (self.tls.clone(), endpoint.asserts.clone());
         cx.background_spawn(async move {
             let request = request?;
-            let response = http::send(&request, tls)?;
+            let (response, feed) = http::open(&request, tls)?;
+            if feed.is_some() {
+                asserts.clear();
+            }
             // 有断言用到 JSON 路径才解析整个响应体
             let json = asserts.iter().any(|a| a.source.trim().starts_with('$')).then(|| serde_json::from_slice(&response.body).ok()).flatten();
             let checks = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
-            Ok(Outcome { sent: http::sent(request)?, views: crate::response::views(&response), response, checks })
+            Ok((Outcome { sent: http::sent(request)?, views: crate::response::views(&response), response, checks }, feed))
         })
     }
 
     fn toggle_stream(&mut self, id: usize, endpoint: &Endpoint, window: &mut Window, cx: &mut Context<Self>) {
-        let request = Self::build(endpoint, &self.vars());
-        let (tls, websocket) = (self.tls.clone(), endpoint.protocol == Protocol::Ws);
-        let stream = self.streams.entry(id).or_default();
-        if stream.live.take().is_some() {
+        if self.disconnect(id) {
             return cx.notify();
         }
-        let request = match request {
-            Ok(request) => request,
-            Err(message) => {
-                self.push_message(id, Event::Closed(message), cx);
-                return;
+        match Self::build(endpoint, &self.vars()) {
+            Ok(request) => {
+                let tls = self.tls.clone();
+                self.attach(id, |emit| http::live(request, tls, emit), window, cx);
             }
-        };
+            Err(message) => {
+                self.streams.entry(id).or_default();
+                self.push_message(id, Event::Closed(message), cx);
+            }
+        }
+    }
+
+    /// 断开长连接；本来就没连着时返回 false。
+    fn disconnect(&mut self, id: usize) -> bool {
+        self.streams.get_mut(&id).is_some_and(|stream| stream.live.take().is_some())
+    }
+
+    /// 把一个长连接收到的内容接到界面上；`start` 拿到回调后开始收。
+    fn attach(&mut self, id: usize, start: impl FnOnce(Box<dyn FnMut(Event) -> bool + Send>) -> Live, window: &mut Window, cx: &mut Context<Self>) {
         let (tx, mut rx) = futures_channel::mpsc::unbounded();
-        stream.live = Some(http::live(request, websocket, tls, move |event| tx.unbounded_send(event).is_ok()));
+        let stream = self.streams.entry(id).or_default();
+        stream.live = Some(start(Box::new(move |event| tx.unbounded_send(event).is_ok())));
         stream.task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.next().await {
                 if this.update(cx, |this, cx| this.push_message(id, event, cx)).is_err() {
@@ -839,7 +863,10 @@ impl Roundtrip {
                 }) else {
                     continue;
                 };
-                let result = summarize(work.await);
+                let result = summarize(work.await.and_then(|(outcome, feed)| match feed {
+                    Some(_) => Err("返回的是事件流，批量测试暂不支持".into()),
+                    None => Ok(outcome),
+                }));
                 this.update(cx, |this, cx| {
                     this.runner.results.insert(id, result);
                     cx.notify();

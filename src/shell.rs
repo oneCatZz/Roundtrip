@@ -15,7 +15,7 @@ use gpui_kit::{
         dialog::DialogButtonProps,
         input::{Editor, EditorState, Input, InputState},
         list::ListItem,
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         tab::{Tab, TabBar},
         tree::tree,
         *,
@@ -96,8 +96,8 @@ impl Roundtrip {
             let endpoint = self.ws.get(id)?;
             Some(
                 Tab::new()
-                    .label(endpoint.name.clone())
-                    .prefix(div().pl_2().child(badge(endpoint.badge(), cx)))
+                    .aria_label(endpoint.name.clone())
+                    .child(h_flex().min_w_0().gap_2().child(badge(endpoint.badge(), cx).flex_shrink_0()).child(div().min_w_0().truncate().child(endpoint.name.clone())))
                     .suffix(div().pr_1().child(
                         Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -107,11 +107,14 @@ impl Roundtrip {
             )
         });
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
-        let bar = TabBar::new("open-requests").segmented().small().max_w_full().max_width(px(180.)).track_scroll(&self.tab_scroll).on_click(cx.listener(|this, at: &usize, window, cx| {
+        // 不要整条灰底，只让当前标签浮起来
+        let bar = TabBar::new("open-requests").segmented().bg(cx.theme().transparent).max_w_full().max_width(px(240.)).track_scroll(&self.tab_scroll).on_click(cx.listener(|this, at: &usize, window, cx| {
             if let Some(&id) = this.open.get(*at) {
                 this.select(id, window, cx);
             }
         }));
+        // 标题栏里按下鼠标会被系统当成拖动窗口，要先拦住，按钮才收得到点击
+        let hold = |button: Button| div().flex_shrink_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button);
         TitleBar::new().h(px(44.)).bg(cx.theme().sidebar).border_b_0().child(
             h_flex()
                 .flex_1()
@@ -119,12 +122,12 @@ impl Roundtrip {
                 .min_w_0()
                 .gap_2()
                 .pr_2()
-                .child(Button::new("sidebar").ghost().small().icon(Glyph::PanelLeft).tooltip(t("显示或隐藏侧边栏")).on_click(cx.listener(|this, _, _, cx| {
+                .child(hold(Button::new("sidebar").ghost().small().icon(Glyph::PanelLeft).tooltip(t("显示或隐藏侧边栏")).on_click(cx.listener(|this, _, _, cx| {
                     this.settings.sidebar = !this.settings.sidebar;
                     this.touch(cx);
-                })))
+                }))))
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
-                .child(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))))
+                .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
                 .child(picker("env", Some(t("当前环境")), None, envs, self.env_index(), cx, |this, ix, _, cx| {
                     this.settings.env = this.ws.envs[ix].name.clone();
                     this.touch(cx);
@@ -188,8 +191,9 @@ impl Roundtrip {
         } else {
             None
         };
+        let view = cx.entity();
         v_flex().id("history-list").size_full().overflow_y_scroll().children(hint.map(|hint| div().p_2().text_color(muted).child(hint))).children(visits.into_iter().map(|(ix, visit)| {
-            let id = visit.id;
+            let (id, view) = (visit.id, view.clone());
             let (label, color) = match visit.result {
                 Ok(status) => (status.to_string().into(), status_color(status, cx)),
                 Err(()) => (t("失败"), cx.theme().red),
@@ -207,6 +211,7 @@ impl Roundtrip {
                 .child(div().flex_1().min_w_0().truncate().child(visit.name.clone()))
                 .child(div().text_size(small).text_color(muted).child(visit.at.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
+                .context_menu(move |menu, _, cx| Self::side_menu(&view, id, menu, cx))
         }))
     }
 
@@ -219,6 +224,7 @@ impl Roundtrip {
         if self.tree.read(cx).entry(0).is_none() {
             return div().p_2().text_color(cx.theme().muted_foreground).child(t("没有匹配的请求。")).into_any_element();
         }
+        let target = view.clone();
         tree(&self.tree, move |ix, entry, _, _, cx| {
             let item = entry.item();
             let row = ListItem::new(ix).h(px(28.)).px_2().rounded(cx.theme().radius);
@@ -240,6 +246,10 @@ impl Roundtrip {
                 .when(active, |item| item.bg(cx.theme().sidebar_accent))
                 .child(h_flex().gap_2().child(div().w(px(46.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx)))
+        })
+        .context_menu(move |_, entry, menu, _, cx| match entry.item().id.parse() {
+            Ok(id) if !entry.is_folder() => Self::side_menu(&target, id, menu, cx),
+            _ => menu,
         })
         .into_any_element()
     }

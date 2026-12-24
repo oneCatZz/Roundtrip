@@ -245,7 +245,7 @@ impl Roundtrip {
 
     fn swatches(&self, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let current = if dark { &self.settings.dark } else { &self.settings.light };
-        h_flex().flex_wrap().gap_3().children(theme::names(dark).map(|name| {
+        h_flex().flex_wrap().items_start().gap_3().children(theme::names(dark).map(|name| {
             let [shell, window, button, accent] = theme::swatch(&self.settings, name, dark);
             let chosen = current == name;
             let line = cx.theme().border;

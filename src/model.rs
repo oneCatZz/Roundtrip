@@ -12,24 +12,22 @@ pub enum Protocol {
     Http,
     Graphql,
     Ws,
-    Sse,
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 4] = [Self::Http, Self::Graphql, Self::Ws, Self::Sse];
+    pub const ALL: [Protocol; 3] = [Self::Http, Self::Graphql, Self::Ws];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Http => "HTTP",
             Self::Graphql => "GraphQL",
             Self::Ws => "WebSocket",
-            Self::Sse => "SSE",
         }
     }
 
     /// 连接会一直保持，而不是一问一答。
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Ws | Self::Sse)
+        self == Self::Ws
     }
 }
 
@@ -133,7 +131,6 @@ impl Endpoint {
             Protocol::Http => &self.method,
             Protocol::Graphql => "GQL",
             Protocol::Ws => "WS",
-            Protocol::Sse => "SSE",
         }
     }
 }
@@ -230,13 +227,24 @@ pub fn lookup<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
 
 // ---- 文件格式 ----
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FileProtocol {
+    #[default]
+    Http,
+    Graphql,
+    Ws,
+    /// 旧文件里单独的一种协议，读进来就是 HTTP。
+    Sse,
+}
+
 #[derive(Deserialize)]
 struct File {
     name: String,
     #[serde(default)]
     order: i64,
     #[serde(default)]
-    protocol: Protocol,
+    protocol: FileProtocol,
     #[serde(default)]
     method: String,
     url: String,
@@ -328,15 +336,28 @@ pub fn to_toml(e: &Endpoint) -> String {
 pub fn from_toml(folder: &str, text: &str, keychain: impl FnOnce() -> Option<String>) -> Result<Endpoint, String> {
     let file: File = toml::from_str(text).map_err(|e| e.message().to_string())?;
     let secret = if file.auth.in_keychain { keychain().unwrap_or_default() } else { file.auth.secret };
+    let mut headers = file.headers;
+    let protocol = match file.protocol {
+        FileProtocol::Http => Protocol::Http,
+        FileProtocol::Graphql => Protocol::Graphql,
+        FileProtocol::Ws => Protocol::Ws,
+        FileProtocol::Sse => {
+            // 以前这个请求头是自动带上的
+            if !headers.iter().any(|h| h.on && h.name.eq_ignore_ascii_case("accept")) {
+                headers.push(Pair::new("Accept", "text/event-stream"));
+            }
+            Protocol::Http
+        }
+    };
     Ok(Endpoint {
         folder: folder.into(),
         name: file.name,
         order: file.order,
-        protocol: file.protocol,
+        protocol,
         method: if file.method.is_empty() { "GET".into() } else { file.method },
         url: file.url,
         params: file.params,
-        headers: file.headers,
+        headers,
         auth: Auth { kind: file.auth.kind, name: file.auth.name, secret },
         body: file.body.text,
         variables: file.body.variables,

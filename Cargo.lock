@@ -6220,6 +6220,7 @@ dependencies = [
  "futures-util",
  "gpui-kit",
  "keyring",
+ "raw-window-handle",
  "rustls",
  "serde",
  "serde_json",
@@ -6227,6 +6228,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tungstenite",
  "webpki-roots",
+ "windows 0.62.2",
 ]
 
 [[package]]

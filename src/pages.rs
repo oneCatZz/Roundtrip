@@ -116,13 +116,14 @@ impl Roundtrip {
             .child(Button::new("add-env").outline().label(t("添加环境")).on_click(cx.listener(|this, _, window, cx| this.env_dialog(None, window, cx))));
         let cell = || div().w(px(230.)).flex_shrink_0();
         let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
+        let many = self.ws.envs.len() > 1;
         let titles = row().text_color(muted).child(div().w(px(130.)).flex_shrink_0().child(t("名称"))).children(self.ws.envs.iter().enumerate().map(|(ix, env)| {
             cell().child(
                 h_flex()
                     .gap_1()
-                    .child(div().min_w_0().truncate().child(if ix == current { tf("{}（当前）", &[&env.name]) } else { env.name.clone() }))
+                    .child(div().min_w_0().truncate().child(if many && ix == current { tf("{}（当前）", &[&env.name]) } else { env.name.clone() }))
                     .child(Button::new(("edit-env", ix)).ghost().xsmall().icon(Glyph::Pencil).tooltip(t("重命名")).on_click(cx.listener(move |this, _, window, cx| this.env_dialog(Some(ix), window, cx))))
-                    .when(self.ws.envs.len() > 1, |e| e.child(Button::new(("drop-env", ix)).ghost().xsmall().icon(IconName::Close).tooltip(t("删除环境")).on_click(cx.listener(move |this, _, window, cx| this.drop_env(ix, window, cx))))),
+                    .when(many || !self.env_rows.is_empty(), |e| e.child(Button::new(("drop-env", ix)).ghost().xsmall().icon(IconName::Close).tooltip(t("删除环境")).on_click(cx.listener(move |this, _, window, cx| this.drop_env(ix, window, cx))))),
             )
         }));
         let rows = self.env_rows.iter().enumerate().map(|(at, var)| {
@@ -213,9 +214,12 @@ impl Roundtrip {
                 .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("删除")).ok_variant(button::ButtonVariant::Danger).cancel_text(t("取消")))
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| {
-                        if let Some(ix) = this.ws.envs.iter().position(|e| e.name == target).filter(|_| this.ws.envs.len() > 1) {
+                        if let Some(ix) = this.ws.envs.iter().position(|e| e.name == target) {
                             this.ws.clear_env_secrets(ix);
                             this.ws.envs.remove(ix);
+                            if this.ws.envs.is_empty() {
+                                this.ws.envs.push(Env::blank());
+                            }
                         }
                         this.load_env_rows(window, cx);
                         this.touch(cx);

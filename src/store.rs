@@ -84,8 +84,8 @@ impl Default for Settings {
         Self {
             lang: Lang::Zh,
             mode: Mode::System,
-            light: "石墨".into(),
-            dark: "石墨".into(),
+            light: "Default Light".into(),
+            dark: "Default Dark".into(),
             custom: Custom::default(),
             ui: FontPrefs { fallbacks: list(&["PingFang SC", "Microsoft YaHei UI", "Noto Sans SC"]), ..Default::default() },
             code: FontPrefs { fallbacks: list(&["Menlo", "Consolas", "Noto Sans SC"]), ..Default::default() },
@@ -140,6 +140,13 @@ pub struct Saved {
 pub struct Env {
     pub name: String,
     pub vars: Vars,
+}
+
+impl Env {
+    /// 没有任何环境时用的空环境。
+    pub fn blank() -> Self {
+        Self { name: crate::i18n::t("默认").to_string(), vars: Vars::new() }
+    }
 }
 
 pub struct Workspace {

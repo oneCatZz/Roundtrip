@@ -16,6 +16,8 @@ mod settings;
 mod shell;
 mod store;
 mod theme;
+#[cfg(windows)]
+mod tray;
 
 use app::Roundtrip;
 use gpui_kit::{component::TitleBar, *};
@@ -41,9 +43,15 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    // 单独指定了配置目录的，算另一份，可以同时开
+    #[cfg(windows)]
+    if std::env::var_os("ROUNDTRIP_CONFIG").is_none() && tray::reveal_running() {
+        return;
+    }
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
         gpui_kit::init(cx);
-        let settings = store::Settings::load();
+        let mut settings = store::Settings::load();
+        theme::normalize(&mut settings);
         i18n::set(settings.lang);
         let fonts = cx.text_system().all_font_names();
         theme::apply(&settings, &fonts, cx);
@@ -75,6 +83,8 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Roundtrip");
+            #[cfg(windows)]
+            tray::install(window, cx);
             cx.new(|cx| Roundtrip::new(settings, fonts, window, cx))
         })
         .detach_and_log_err(cx);

@@ -23,6 +23,11 @@ futures-util = "0.3"
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 keyring = "4.2"
 
+# 托盘图标；这两个库界面库本来就在用
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [features]
 # 只用于自动截图和点击检查，发布时不要打开
 driver = ["gpui-kit/driver"]

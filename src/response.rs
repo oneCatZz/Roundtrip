@@ -237,19 +237,22 @@ impl Roundtrip {
             None => return frame.child(empty(t("还没有响应"), tf("点“发送”，或按 {}", &[if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }]), cx)),
         };
         let response = &outcome.response;
+        let events = self.streams.contains_key(&id);
         let color = status_color(response.status, cx);
         let muted = cx.theme().muted_foreground;
         let passed = outcome.checks.iter().filter(|(_, c)| c.ok).count();
         let checks: SharedString = if outcome.checks.is_empty() { t("断言") } else { format!("{} {passed}/{}", t("断言"), outcome.checks.len()).into() };
         let tabs = [ResTab::Body, ResTab::Headers, ResTab::Request, ResTab::Asserts, ResTab::Time];
-        let bar = TabBar::new("response-tabs").segmented().small().max_w_full().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), t("实际请求"), checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
+        let bar = TabBar::new("response-tabs").underline().w_full().flex_shrink_0().px_3().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), t("实际请求"), checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
             this.res_tab = tabs[*ix];
             cx.notify();
         }));
         let content = match self.res_tab {
+            ResTab::Body if events => self.stream_view(id, protocol, cx).into_any_element(),
             ResTab::Body => self.body_view(outcome, cx).into_any_element(),
             ResTab::Headers => list("response-headers", response.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)), cx).into_any_element(),
             ResTab::Request => self.sent_view(&outcome.sent, cx).into_any_element(),
+            ResTab::Asserts if events => empty(t("事件流不检查断言"), t("断言要等响应收完才能检查。"), cx).into_any_element(),
             ResTab::Asserts if outcome.checks.is_empty() => empty(t("还没有断言"), t("在左侧“断言”里添加，每次发送都会自动检查。"), cx).into_any_element(),
             ResTab::Asserts => list(
                 "checks",
@@ -266,14 +269,13 @@ impl Roundtrip {
         };
         frame
             .child(
-                header(cx).child(div().flex_1().min_w_0().overflow_hidden().flex().child(bar)).child(
+                bar.suffix(
                     h_flex()
                         .gap_2()
-                        .pr_1()
                         .flex_shrink_0()
                         .child(div().size(px(7.)).rounded_full().bg(color))
                         .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", response.status, response.reason)))
-                        .child(div().text_color(muted).child(size_text(response.body.len()))),
+                        .when(!events, |e| e.child(div().text_color(muted).child(size_text(response.body.len())))),
                 ),
             )
             .child(div().flex_1().min_h_0().child(content))
@@ -398,7 +400,8 @@ impl Roundtrip {
         let (muted, tone) = (cx.theme().muted_foreground, if connected { cx.theme().green } else { cx.theme().muted_foreground });
         let title = if protocol == Protocol::Ws { t("消息") } else { t("事件") };
         let content = if messages.is_empty() {
-            empty(if protocol == Protocol::Ws { t("还没有消息") } else { t("还没有事件") }, t("点“连接”后，收到的内容会按时间排在这里。"), cx).into_any_element()
+            let (title, hint) = if protocol == Protocol::Ws { (t("还没有消息"), t("点“连接”后，收到的内容会按时间排在这里。")) } else { (t("还没有事件"), t("新收到的事件会排在这里。")) };
+            empty(title, hint, cx).into_any_element()
         } else {
             v_flex().id("messages").size_full().overflow_y_scroll().track_scroll(&self.stream_scroll).children(messages.iter().map(|m| self.message(m, cx))).into_any_element()
         };

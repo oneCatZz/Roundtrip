@@ -63,8 +63,8 @@ fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
-trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
 
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
@@ -117,7 +117,8 @@ fn connect(url: &str, tls: Arc<rustls::ClientConfig>, lap: &mut dyn FnMut(Phase)
     Ok((stream, handle, Target { secure, host, port, path }))
 }
 
-pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Response, String> {
+/// 发送并读完响应。响应是事件流时不等它结束：先返回没有正文的响应，事件由 `Feed` 接着读。
+pub fn open(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<(Response, Option<Feed>), String> {
     let mut timing = Vec::new();
     let mut mark = Instant::now();
     let mut lap = |phase| {
@@ -125,7 +126,7 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
         timing.push((phase, now - mark));
         mark = now;
     };
-    let (mut stream, _, target) = connect(&request.url, tls, &mut lap)?;
+    let (mut stream, socket, target) = connect(&request.url, tls, &mut lap)?;
     let failed = |e: std::io::Error| format!("发送失败：{}", explain(&e));
     stream.write_all(&encode(request, &target)?).map_err(failed)?;
     stream.flush().map_err(failed)?;
@@ -138,6 +139,12 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     let chunked = find(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let length = find(&headers, "content-length").and_then(|v| v.parse::<usize>().ok());
     let empty = status == 204 || status == 304 || request.method == "HEAD";
+    let events = find(&headers, "content-type").is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
+    // 出错时的响应会正常结束，按普通响应读完
+    if events && !empty && (200..300).contains(&status) {
+        let feed = Feed { stream, socket, chunked, left: length, raw: data };
+        return Ok((Response { status, reason, headers, body: vec![], timing }, Some(feed)));
+    }
     if !empty && !chunked && length.is_some_and(|n| n > MAX_BODY) {
         return Err("响应超过 20 MB，已停止读取".into());
     }
@@ -175,7 +182,12 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     }
     body.shrink_to_fit();
     lap(Phase::Download);
-    Ok(Response { status, reason, headers, body, timing })
+    Ok((Response { status, reason, headers, body, timing }, None))
+}
+
+#[cfg(test)]
+fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Response, String> {
+    open(request, tls).map(|(response, _)| response)
 }
 
 /// 读完响应头，跳过 1xx；多读到的正文留在 `data` 里。
@@ -343,15 +355,25 @@ impl Drop for Live {
 const POLL: Duration = Duration::from_millis(60);
 
 /// 在单独的线程里保持连接，事件通过 `emit` 送出；`emit` 返回 false 表示没人要听了。
-pub fn live(request: Request, websocket: bool, tls: Arc<rustls::ClientConfig>, mut emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+fn keep(mut emit: impl FnMut(Event) -> bool + Send + 'static, run: impl FnOnce(&AtomicBool, &mpsc::Receiver<String>, &mut dyn FnMut(Event) -> bool) -> Result<(), String> + Send + 'static) -> Live {
     let stop = Arc::new(AtomicBool::new(false));
     let (outbox, inbox) = mpsc::channel();
     let flag = stop.clone();
     std::thread::spawn(move || {
-        let result = if websocket { run_ws(&request, tls, &flag, &inbox, &mut emit) } else { run_sse(&request, tls, &flag, &mut emit) };
+        let result = run(&flag, &inbox, &mut emit);
         emit(Event::Closed(result.err().unwrap_or_default()));
     });
     Live { stop, outbox }
+}
+
+/// 建立 WebSocket 连接。
+pub fn live(request: Request, tls: Arc<rustls::ClientConfig>, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+    keep(emit, move |stop, inbox, emit| run_ws(&request, tls, stop, inbox, emit))
+}
+
+/// 接着读一个已经打开的事件流。
+pub fn follow(feed: Feed, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+    keep(emit, move |stop, _, emit| feed.run(stop, emit))
 }
 
 fn idle(error: &std::io::Error) -> bool {
@@ -406,46 +428,54 @@ fn run_ws(request: &Request, tls: Arc<rustls::ClientConfig>, stop: &AtomicBool, 
     }
 }
 
-fn run_sse(request: &Request, tls: Arc<rustls::ClientConfig>, stop: &AtomicBool, emit: &mut dyn FnMut(Event) -> bool) -> Result<(), String> {
-    let mut request = request.clone();
-    if find(&request.headers, "Accept").is_none() {
-        request.headers.push(("Accept".into(), "text/event-stream".into()));
-    }
-    let (mut stream, socket, target) = connect(&request.url, tls, &mut |_| {})?;
-    stream.write_all(&encode(&request, &target)?).map_err(|e| format!("发送失败：{}", explain(&e)))?;
-    stream.flush().map_err(|e| format!("发送失败：{}", explain(&e)))?;
-    let mut raw = Vec::new();
-    let (status, reason, headers) = read_head(&mut *stream, &mut raw, &mut || {})?;
-    if status != 200 {
-        return Err(format!("服务端拒绝了连接：{status} {reason}"));
-    }
-    if !find(&headers, "content-type").is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream")) {
-        return Err("这个接口返回的不是事件流".into());
-    }
-    let chunked = find(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
-    emit(Event::Open);
-    let mut events = Events::default();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let ended = if chunked { drain_chunks(&mut raw, &mut events.buffer)? } else { events.buffer.append(&mut raw); false };
-        while let Some((name, data)) = events.next() {
-            if !emit(Event::In(name, data)) {
-                return Ok(());
-            }
-        }
-        if raw.len() + events.buffer.len() > MAX_BODY {
-            return Err("单个事件超过 20 MB，已断开".into());
-        }
-        if ended || stop.load(Ordering::Relaxed) {
+/// 已经收到响应头、还没读事件的连接；丢掉它就会断开。
+pub struct Feed {
+    stream: Box<dyn Stream>,
+    socket: TcpStream,
+    chunked: bool,
+    /// 声明了长度时还剩多少没读。
+    left: Option<usize>,
+    raw: Vec<u8>,
+}
+
+impl Feed {
+    fn run(self, stop: &AtomicBool, emit: &mut dyn FnMut(Event) -> bool) -> Result<(), String> {
+        let Feed { mut stream, socket, chunked, mut left, mut raw } = self;
+        socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+        if !emit(Event::Open) {
             return Ok(());
         }
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(()),
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            Err(e) if idle(&e) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(format!("连接中断：{}", explain(&e))),
+        let mut events = Events::default();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let ended = if chunked {
+                drain_chunks(&mut raw, &mut events.buffer)?
+            } else {
+                if let Some(left) = &mut left {
+                    raw.truncate(*left);
+                    *left -= raw.len();
+                }
+                events.buffer.append(&mut raw);
+                left == Some(0)
+            };
+            while let Some((name, data)) = events.next() {
+                if !emit(Event::In(name, data)) {
+                    return Ok(());
+                }
+            }
+            if raw.len() + events.buffer.len() > MAX_BODY {
+                return Err("单个事件超过 20 MB，已断开".into());
+            }
+            if ended || stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e) if idle(&e) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(format!("连接中断：{}", explain(&e))),
+            }
         }
     }
 }
@@ -553,7 +583,8 @@ mod tests {
     fn listen(path: &str, websocket: bool, act: impl Fn(&Live, &Event) + Send + 'static) -> Vec<Event> {
         let base = crate::demo::start();
         let (tx, rx) = mpsc::channel();
-        let live = live(get(format!("{base}{path}")), websocket, tls_config(), move |e| tx.send(e).is_ok());
+        let (request, emit) = (get(format!("{base}{path}")), move |e| tx.send(e).is_ok());
+        let live = if websocket { live(request, tls_config(), emit) } else { follow(open(&request, tls_config()).unwrap().1.expect("应该是事件流"), emit) };
         let mut out = vec![];
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(8)) {
             act(&live, &event);
@@ -583,7 +614,7 @@ mod tests {
     fn server_sent_events() {
         let events = listen("/kitchen/events", false, |_, _| {});
         assert!(events[0] == Event::Open && matches!(&events[1], Event::In(name, data) if name == "grind" && data.contains("ord_1042")), "{events:?}");
-        assert!(matches!(&listen("/menu", false, |_, _| {})[0], Event::Closed(why) if why.contains("事件流")));
+        assert!(open(&get(format!("{}/menu", crate::demo::start())), tls_config()).unwrap().1.is_none());
     }
 
     #[test]

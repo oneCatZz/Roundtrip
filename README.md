@@ -8,11 +8,12 @@
 
 ## 能做什么
 
-- HTTP、GraphQL、WebSocket、SSE，分段显示一次往返的耗时
+- HTTP、GraphQL、WebSocket，分段显示一次往返的耗时；HTTP 响应是事件流（SSE）时逐条显示
 - 环境变量、鉴权（Bearer、Basic、API Key）、断言和批量测试
 - 导入 cURL、Postman 集合、OpenAPI（JSON / YAML）；导出 cURL
 - 响应按格式化、表格、原文、十六进制或图片查看，可以存到本地
-- 八套配色加自定义，界面字体和代码字体分开设置，中英文界面
+- 内置 GPUI Kit 官方仓库的全部主题（Apache-2.0），也可以自定义颜色；界面字体和代码字体分开设置，中英文界面
+- Windows 上关闭窗口会收进托盘，右键托盘图标可以退出
 
 ## 文件放在哪里
 

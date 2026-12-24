@@ -1,60 +1,63 @@
-//! 配色和字体。每套配色只给强调色、底色和浓度，其余颜色在 OKLCH 空间里推导，自定义颜色也能保证对比度。
+//! 配色和字体。内置配色是 GPUI Kit 官方仓库的主题文件；自定义配色在 OKLCH 空间里推导，保证对比度。
 
 use crate::store::{FontPrefs, Mode, Settings};
 use gpui_kit::{
-    component::theme::{Theme, ThemeConfig, ThemeMode},
+    component::theme::{Theme, ThemeColor, ThemeConfig, ThemeMode, ThemeSet},
     *,
 };
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-pub struct Scheme {
-    pub name: &'static str,
-    accent: &'static str,
-    base: &'static str,
-    chroma: f64,
-    /// 主按钮用墨色而不是强调色。
-    ink: bool,
-    /// 只用于深色的配色给出明度偏移。
-    dark_only: Option<f64>,
-}
-
-const fn scheme(name: &'static str, accent: &'static str, base: &'static str, chroma: f64, ink: bool, dark_only: Option<f64>) -> Scheme {
-    Scheme { name, accent, base, chroma, ink, dark_only }
-}
-
 pub const CUSTOM: &str = "自定义";
-pub const SCHEMES: [Scheme; 8] = [
-    scheme("石墨", "#3657d6", "#56708c", 0.004, true, None),
-    scheme("松林", "#1f7a55", "#4f7a63", 0.012, false, None),
-    scheme("海港", "#1d6c9e", "#4d7690", 0.012, false, None),
-    scheme("陶土", "#b0502f", "#96705c", 0.011, false, None),
-    scheme("梅子", "#8d3a6b", "#83647a", 0.012, false, None),
-    scheme("系统蓝", "#0067d6", "#777777", 0., false, None),
-    scheme("极夜", "#7f9cf0", "#56708c", 0.004, true, Some(-0.115)),
-    scheme("柔灰", "#c9a26b", "#7b7466", 0.006, true, Some(0.05)),
+
+macro_rules! theme_files {
+    ($($name:literal),+ $(,)?) => { [$(include_str!(concat!("../assets/themes/", $name, ".json"))),+] };
+}
+
+/// 按这个顺序出现在设置里。
+const FILES: [&str; 22] = theme_files![
+    "default", "macos-classic", "adventure", "alduin", "asciinema", "aurora", "ayu",
+    "catppuccin", "everforest", "fahrenheit", "flexoki", "gruvbox", "harper", "hybrid",
+    "jellybeans", "kibble", "mellifluous", "molokai", "solarized", "spaceduck", "tokyonight",
+    "twilight",
 ];
+
+struct Preset {
+    config: ThemeConfig,
+    swatch: [Hsla; 4],
+}
+
+thread_local! {
+    // 程序运行期间一直要用，所以不释放
+    static PRESETS: &'static [Preset] = {
+        let sets = FILES.iter().map(|text| serde_json::from_str::<ThemeSet>(text).expect("主题文件有误"));
+        let list: Vec<Preset> = sets.flat_map(|set| set.themes).map(|config| Preset { swatch: sample(&config), config }).collect();
+        Box::leak(list.into_boxed_slice())
+    };
+}
+
+fn presets() -> &'static [Preset] {
+    PRESETS.with(|list| *list)
+}
+
+fn preset(name: &str, dark: bool) -> Option<&'static Preset> {
+    presets().iter().find(|p| p.config.mode.is_dark() == dark && &*p.config.name == name)
+}
 
 /// 某种明暗下可以选的配色名称。
 pub fn names(dark: bool) -> impl Iterator<Item = &'static str> {
-    SCHEMES.iter().filter(move |s| dark || s.dark_only.is_none()).map(|s| s.name).chain([CUSTOM])
+    presets().iter().filter(move |p| p.config.mode.is_dark() == dark).map(|p| -> &'static str { &p.config.name }).chain([CUSTOM])
 }
 
-struct Seed {
-    accent: (f64, f64),
-    hue: f64,
-    chroma: f64,
-    ink: bool,
-    shift: f64,
-}
-
-fn seed(settings: &Settings, name: &str) -> Seed {
-    if name == CUSTOM {
-        let c = &settings.custom;
-        return Seed { accent: chroma_hue(&c.accent), hue: chroma_hue(&c.base).1, chroma: c.strength.clamp(0., 40.) as f64 / 1000., ink: false, shift: 0. };
+/// 认不出的配色名换成默认的，比如以前版本的内置配色。
+pub fn normalize(settings: &mut Settings) {
+    let fresh = Settings::default();
+    if !names(false).any(|name| name == settings.light) {
+        settings.light = fresh.light;
     }
-    let s = SCHEMES.iter().find(|s| s.name == name).unwrap_or(&SCHEMES[0]);
-    Seed { accent: chroma_hue(s.accent), hue: chroma_hue(s.base).1, chroma: s.chroma, ink: s.ink, shift: s.dark_only.unwrap_or(0.) }
+    if !names(true).any(|name| name == settings.dark) {
+        settings.dark = fresh.dark;
+    }
 }
 
 fn oklch(l: f64, c: f64, h: f64) -> String {
@@ -83,34 +86,43 @@ fn chroma_hue(hex: &str) -> (f64, f64) {
 
 /// 设置页上的小样：底面、面板、按钮、强调色。
 pub fn swatch(settings: &Settings, name: &str, dark: bool) -> [Hsla; 4] {
-    let config = config(settings, name, dark);
-    ["sidebar.background", "background", "primary.background", "link"].map(|key| hex(config["colors"][key].as_str().unwrap_or("#808080")))
+    preset(name, dark).map_or_else(|| sample(&parse(custom(settings, dark))), |p| p.swatch)
+}
+
+/// 主题文件可以省略一些颜色，套用一遍才知道实际的值。
+fn sample(config: &ThemeConfig) -> [Hsla; 4] {
+    let base = if config.mode.is_dark() { ThemeColor::dark() } else { ThemeColor::light() };
+    let mut theme = Theme::from(&*base);
+    theme.apply_config(&Rc::new(config.clone()));
+    [theme.sidebar, theme.background, theme.primary, theme.link]
+}
+
+fn parse(config: Value) -> ThemeConfig {
+    serde_json::from_value(config).expect("主题字段有误")
 }
 
 pub fn hex(text: &str) -> Hsla {
     Rgba::try_from(text).map(Hsla::from).unwrap_or(gpui_kit::black())
 }
 
-fn config(settings: &Settings, name: &str, dark: bool) -> Value {
-    let Seed { accent: (ac, ah), hue: h, chroma: c, ink, shift } = seed(settings, name);
+/// 自定义配色：由强调色、底色和浓度推导出整套颜色。
+fn custom(settings: &Settings, dark: bool) -> Value {
+    let seed = &settings.custom;
+    let ((ac, ah), (_, h), c) = (chroma_hue(&seed.accent), chroma_hue(&seed.base), seed.strength.clamp(0., 40.) as f64 / 1000.);
     let pick = |light: f64, night: f64| if dark { night } else { light };
-    let tone = |light: f64, night: f64, k: f64| oklch(if dark { night + shift } else { light }, c * if dark { 1. } else { k }, h);
+    let tone = |light: f64, night: f64, k: f64| oklch(if dark { night } else { light }, c * if dark { 1. } else { k }, h);
     let (shell, win, field, pop) = (tone(0.947, 0.19, 1.), tone(0.995, 0.246, 0.25), tone(0.972, 0.212, 0.6), tone(1., 0.305, 0.));
     let (fg, dim) = (oklch(pick(0.24, 0.93), c, h), oklch(pick(0.495, 0.735), c, h));
     let veil = |light: f64, night: f64| format!("{}{:02x}", oklch(pick(0.24, 0.95), c, h), (pick(light, night) * 255.).round() as u8);
     let (line, hover, sel) = (veil(0.1, 0.09), veil(0.055, 0.07), veil(0.09, 0.12));
     let accent = oklch(pick(0.49, 0.77), ac * pick(1., 0.75), ah);
-    let tint = if ink { 0.08 } else { 1. };
-    let level = if ink { pick(0.25, 0.94) } else { pick(0.47, 0.8) };
-    let button = |light: f64, night: f64| oklch(level + pick(light, night), ac * tint * pick(1., 0.75), ah);
+    let level = pick(0.47, 0.8);
+    let button = |light: f64, night: f64| oklch(level + pick(light, night), ac * pick(1., 0.75), ah);
     let on = if dark { oklch(0.2, ac * 0.2, ah) } else { "#ffffff".into() };
     let [ok, bad, warn, vio, tea] = if dark { ["#74cc9c", "#f58f85", "#e0b06c", "#bda6e6", "#79c3ce"] } else { ["#1b7048", "#b5342b", "#8f5610", "#6a4a9c", "#1b6673"] };
     let clear = format!("{win}00");
     json!({
-        "name": format!("Roundtrip {}", if dark { "dark" } else { "light" }), "mode": if dark { "dark" } else { "light" },
-        "radius": 7, "radius.lg": 9, "shadow": true,
-        // 组件默认用 0.875rem，换算后正好是设置的字号
-        "font.size": settings.ui.size / 0.875, "mono_font.size": settings.code.size,
+        "name": CUSTOM, "mode": if dark { "dark" } else { "light" },
         "colors": {
             "background": win, "foreground": fg, "border": line, "input.border": line, "ring": accent, "caret": fg, "selection.background": format!("{accent}40"),
             "muted.background": field, "muted.foreground": dim, "accent.background": hover, "accent.foreground": fg, "popover.background": pop, "popover.foreground": fg,
@@ -163,10 +175,13 @@ pub fn font(prefs: &FontPrefs, code: bool, ligatures: bool, installed: &[String]
 
 pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
     let build = |name: &str, dark: bool| {
-        let mut config = config(settings, name, dark);
-        config["font.family"] = json!(font(&settings.ui, false, true, installed).family.to_string());
-        config["mono_font.family"] = json!(font(&settings.code, true, true, installed).family.to_string());
-        Rc::new(serde_json::from_value::<ThemeConfig>(config).expect("主题字段有误"))
+        let mut config = preset(name, dark).map_or_else(|| parse(custom(settings, dark)), |p| p.config.clone());
+        // 组件默认用 0.875rem，换算后正好是设置的字号
+        (config.font_size, config.mono_font_size) = (Some(settings.ui.size / 0.875), Some(settings.code.size));
+        config.font_family = Some(font(&settings.ui, false, true, installed).family);
+        config.mono_font_family = Some(font(&settings.code, true, true, installed).family);
+        (config.radius, config.radius_lg) = (Some(7), Some(9));
+        Rc::new(config)
     };
     let (light, dark) = (build(&settings.light, false), build(&settings.dark, true));
     let theme = Theme::global_mut(cx);
@@ -195,21 +210,19 @@ mod tests {
     }
 
     #[test]
-    fn text_stays_readable_in_every_scheme() {
+    fn text_stays_readable_with_custom_colors() {
         let mut settings = Settings::default();
         for (accent, base, strength) in [("#ffe000", "#00ff00", 40.), ("#000000", "#ff0000", 40.), ("#00c2a8", "x", 0.)] {
             settings.custom = crate::store::Custom { accent: accent.into(), base: base.into(), strength };
             for dark in [false, true] {
-                for name in names(dark) {
-                    let config = config(&settings, name, dark);
-                    let color = |key: &str| config["colors"][key].as_str().unwrap().to_string();
-                    for (text, ground, least) in [("foreground", "background", 7.), ("muted.foreground", "sidebar.background", 4.5), ("link", "background", 4.), ("primary.foreground", "primary.background", 4.5)] {
-                        let (a, b) = (luminance(&color(text)), luminance(&color(ground)));
-                        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                        assert!(ratio >= least, "{name} dark={dark} {text}: {ratio:.2} ({accent})");
-                    }
-                    serde_json::from_value::<ThemeConfig>(config).unwrap();
+                let config = custom(&settings, dark);
+                let color = |key: &str| config["colors"][key].as_str().unwrap().to_string();
+                for (text, ground, least) in [("foreground", "background", 7.), ("muted.foreground", "sidebar.background", 4.5), ("link", "background", 4.), ("primary.foreground", "primary.background", 4.5)] {
+                    let (a, b) = (luminance(&color(text)), luminance(&color(ground)));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= least, "dark={dark} {text}: {ratio:.2} ({accent})");
                 }
+                serde_json::from_value::<ThemeConfig>(config).unwrap();
             }
         }
     }

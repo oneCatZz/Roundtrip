@@ -6,7 +6,7 @@ use crate::{
     i18n::{t, tf},
     import,
     model::{Assert, AuthKind, Op, Pair, Protocol},
-    shell::{badge, badge_color, header, millis, panel, picker, status_color},
+    shell::{badge, badge_color, millis, panel, picker, status_color},
 };
 use gpui_kit::{
     base::{ResizeHandleRenderer, h_resizable},
@@ -14,7 +14,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Editor, Input},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::resizable_panel,
         tab::TabBar,
         *,
@@ -31,7 +31,6 @@ pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
         Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Source],
         Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Source],
         Protocol::Ws => &[Body, Params, Headers, Auth, Source],
-        Protocol::Sse => &[Params, Headers, Auth, Source],
     }
 }
 
@@ -61,14 +60,8 @@ impl Roundtrip {
         let id = self.current.unwrap_or_default();
         let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
         let mono = cx.theme().mono_font_family.clone();
-        let sending = matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. }));
-        let live = self.streams.get(&id).is_some_and(|s| s.live.is_some());
-        let label = match (protocol.is_live(), live, sending) {
-            (true, true, _) => t("断开"),
-            (true, false, _) => t("连接"),
-            (_, _, true) => t("取消"),
-            _ => t("发送"),
-        };
+        let (sending, live) = self.busy(id);
+        let label = self.send_label(id);
         let method = if protocol == Protocol::Http {
             let at = METHODS.iter().position(|m| *m == self.method).unwrap_or(0);
             let button = picker("method", None, Some(badge_color(&self.method, cx)), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
@@ -81,23 +74,7 @@ impl Roundtrip {
             div().px_3().child(badge(self.endpoint().map_or("", |e| e.badge()), cx))
         };
         let view = cx.entity();
-        let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| {
-            type Act = fn(&mut Roundtrip, usize, &mut Window, &mut Context<Roundtrip>);
-            let item = |label: &'static str, act: Act| {
-                let view = view.clone();
-                PopupMenuItem::new(t(label)).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, id, window, cx)))
-            };
-            menu.item(item("重命名或移动", |this, id, window, cx| this.edit_dialog(Some(id), window, cx)))
-                .item(item("复制一份", |this, id, window, cx| this.duplicate(id, window, cx)))
-                .item(item("复制 cURL", |this, _, window, cx| this.copy_curl(window, cx)))
-                .item(item("在文件夹中显示", |this, id, _, cx| {
-                    this.flush(cx);
-                    let path = this.ws.path_of(id).split('/').fold(this.ws.root.join("collections"), |p, part| p.join(part));
-                    cx.reveal_path(&path);
-                }))
-                .separator()
-                .item(item("删除", |this, id, window, cx| this.delete_dialog(id, window, cx)).danger())
-        });
+        let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| Self::endpoint_menu(&view, id, menu));
         panel(cx)
             .flex()
             .items_center()
@@ -115,6 +92,60 @@ impl Roundtrip {
                     .min_w(px(76.))
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
             )
+    }
+
+    /// 是否正在发送、是否连着长连接。
+    fn busy(&self, id: usize) -> (bool, bool) {
+        (matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. })), self.streams.get(&id).is_some_and(|s| s.live.is_some()))
+    }
+
+    /// 再点一次发送会做什么。
+    fn send_label(&self, id: usize) -> SharedString {
+        let (sending, live) = self.busy(id);
+        match (self.ws.get(id).is_some_and(|e| e.protocol.is_live()), live, sending) {
+            (_, true, _) => t("断开"),
+            (true, false, _) => t("连接"),
+            (_, _, true) => t("取消"),
+            _ => t("发送"),
+        }
+    }
+
+    /// 对一个接口能做的操作，不要求它是当前打开的那个。
+    fn endpoint_menu(view: &Entity<Self>, id: usize, menu: PopupMenu) -> PopupMenu {
+        type Act = fn(&mut Roundtrip, usize, &mut Window, &mut Context<Roundtrip>);
+        let item = |label: &'static str, act: Act| {
+            let view = view.clone();
+            PopupMenuItem::new(t(label)).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, id, window, cx)))
+        };
+        menu.item(item("重命名或移动", |this, id, window, cx| this.edit_dialog(Some(id), window, cx)))
+            .item(item("复制一份", |this, id, window, cx| this.duplicate(id, window, cx)))
+            .item(item("复制 cURL", |this, id, window, cx| this.copy_curl(id, window, cx)))
+            .item(item("在文件夹中显示", |this, id, _, cx| {
+                this.flush(cx);
+                let path = this.ws.path_of(id).split('/').fold(this.ws.root.join("collections"), |p, part| p.join(part));
+                cx.reveal_path(&path);
+            }))
+            .separator()
+            .item(item("删除", |this, id, window, cx| this.delete_dialog(id, window, cx)).danger())
+    }
+
+    /// 侧边栏里右键一个接口的菜单：比“更多操作”多一项发送。
+    pub fn side_menu(view: &Entity<Self>, id: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let this = view.read(cx);
+        // 历史记录里的接口可能已经删了
+        if this.ws.get(id).is_none() {
+            return menu;
+        }
+        let send = PopupMenuItem::new(this.send_label(id)).on_click({
+            let view = view.clone();
+            move |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.select(id, window, cx);
+                    this.send(window, cx);
+                })
+            }
+        });
+        Self::endpoint_menu(view, id, menu.item(send).separator())
     }
 
     /// 替换变量后的真实地址，没有值的变量标红。
@@ -144,9 +175,9 @@ impl Roundtrip {
             .child(StyledText::new(url).with_highlights(marks))
     }
 
-    pub fn copy_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.store(cx);
-        let Some(endpoint) = self.endpoint() else { return };
+        let Some(endpoint) = self.ws.get(id) else { return };
         match Self::build(endpoint, &self.vars()) {
             Ok(request) => self.copy(import::to_curl(&request), "已复制，变量已替换成当前环境的值", window, cx),
             Err(message) => window.push_notification((notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
@@ -214,7 +245,7 @@ impl Roundtrip {
             };
             if n > 0 { format!("{name} {n}").into() } else { name }
         });
-        let bar = TabBar::new("request-tabs").segmented().small().selected_index(list.iter().position(|t| *t == self.req_tab).unwrap_or(0)).children(labels.collect::<Vec<SharedString>>()).on_click(cx.listener(
+        let bar = TabBar::new("request-tabs").underline().w_full().flex_shrink_0().px_3().selected_index(list.iter().position(|t| *t == self.req_tab).unwrap_or(0)).children(labels.collect::<Vec<SharedString>>()).on_click(cx.listener(
             move |this, ix: &usize, window, cx| {
                 this.req_tab = list[*ix];
                 if this.req_tab == ReqTab::Source {
@@ -256,7 +287,7 @@ impl Roundtrip {
                 .child(div().flex_1().min_h_0().child(editor(&self.source, t("源文件")).readonly(true)))
                 .into_any_element(),
         };
-        panel(cx).size_full().flex().flex_col().child(header(cx).child(bar)).child(div().flex_1().min_h_0().child(content))
+        panel(cx).size_full().flex().flex_col().child(bar).child(div().flex_1().min_h_0().child(content))
     }
 
     pub fn code_font(&self, cx: &App) -> Font {
