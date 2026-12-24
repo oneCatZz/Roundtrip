@@ -175,6 +175,8 @@ pub struct Roundtrip {
     pub req_tab: ReqTab,
     /// 上次载入的协议；换了协议就回到第一个标签。
     loaded: Protocol,
+    /// 地址栏上一次的内容，用来分辨粘贴和手打。
+    last_url: String,
     pub tab_scroll: ScrollHandle,
 
     pub exchanges: HashMap<usize, Exchange>,
@@ -284,6 +286,7 @@ impl Roundtrip {
             source,
             req_tab: ReqTab::Params,
             loaded: Protocol::Http,
+            last_url: String::new(),
             tab_scroll: ScrollHandle::new(),
             exchanges: HashMap::new(),
             streams: HashMap::new(),
@@ -512,6 +515,7 @@ impl Roundtrip {
         self.method = endpoint.method.clone();
         self.auth = endpoint.auth.kind;
         self.reveal_auth = false;
+        self.last_url = endpoint.url.clone();
         self.url.update(cx, |s, cx| s.set_value(endpoint.url, window, cx));
         self.auth_name.update(cx, |s, cx| s.set_value(endpoint.auth.name, window, cx));
         self.auth_secret.update(cx, |s, cx| {
@@ -548,7 +552,10 @@ impl Roundtrip {
     /// 在地址栏粘贴 cURL 就整条导入；带查询参数的地址把参数拆进表格。
     fn url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.url.read(cx).value().to_string();
-        if text.trim_start().starts_with("curl ")
+        // 上一刻还不是 curl 开头，说明是整条粘贴的；手打的命令不要打到一半就导入
+        let pasted = !std::mem::replace(&mut self.last_url, text.clone()).trim_start().starts_with("cur");
+        if pasted
+            && text.trim_start().starts_with("curl ")
             && let Ok(list) = import::parse(&text)
         {
             // 地址栏里的命令不该留在原来的接口上
