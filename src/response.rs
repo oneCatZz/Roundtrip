@@ -2,7 +2,7 @@
 
 use crate::{
     app::*,
-    http::{Event, Response},
+    http::{Event, Response, Sent},
     i18n::{t, tf, tr},
     model::{Op, Protocol, plain},
     request::{phase_color, phase_name},
@@ -183,44 +183,39 @@ impl Roundtrip {
         }
     }
 
-    /// 准备当前查看方式需要的内容。
+    /// 准备当前查看方式需要的内容；用不到的清空，不留着上一次的响应。
     pub fn show_response(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.image = None;
-        let Some(response) = self.done().map(|o| o.response.clone()) else { return };
-        let list = views(&response);
-        if !list.contains(&self.view) {
-            self.view = list[0];
-        }
-        let raw = String::from_utf8_lossy(&response.body);
-        match self.view {
-            BodyView::Pretty | BodyView::Raw | BodyView::Hex => {
-                let text = match self.view {
-                    BodyView::Pretty => serde_json::from_slice::<Value>(&response.body).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_default(),
-                    BodyView::Hex => hex_dump(&response.body),
-                    _ => clip(&raw).to_string(),
-                };
-                self.response.update(cx, |s, cx| s.set_value(text, window, cx));
+        let (mut text, mut grid) = (String::new(), Grid::default());
+        if let Some(Exchange::Done(outcome)) = self.current.and_then(|id| self.exchanges.get(&id)) {
+            let body = &outcome.response.body;
+            if !outcome.views.contains(&self.view) {
+                self.view = outcome.views[0];
             }
-            BodyView::Table => {
-                let (names, rows) = match serde_json::from_slice::<Value>(&response.body) {
-                    Ok(value) => json_sheet(&value),
-                    Err(_) => csv_sheet(&raw),
-                };
-                self.grid.update(cx, |table, cx| {
+            match self.view {
+                BodyView::Pretty => text = serde_json::from_slice::<Value>(body).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_default(),
+                BodyView::Raw => text = clip(&String::from_utf8_lossy(body)).to_string(),
+                BodyView::Hex => text = hex_dump(body),
+                BodyView::Table => {
+                    let (names, rows) = match serde_json::from_slice::<Value>(body) {
+                        Ok(value) => json_sheet(&value),
+                        Err(_) => csv_sheet(&String::from_utf8_lossy(body)),
+                    };
                     let width = |ix: usize, name: &str| {
                         let widest = rows.iter().take(50).filter_map(|r| r.get(ix)).map(|c| cells(c)).chain([cells(name)]).max().unwrap_or(4);
                         px((widest.min(44) as f32) * 8.2 + 28.)
                     };
-                    let grid = table.delegate_mut();
                     grid.columns = names.iter().enumerate().map(|(ix, name)| Column::new(format!("{ix}"), name.clone()).width(width(ix, name))).collect();
                     grid.rows = rows.into_iter().map(|r| r.into_iter().map(|c| c.chars().take(300).collect::<String>().into()).collect()).collect();
-                    table.refresh(cx);
-                });
-            }
-            BodyView::Image => {
-                self.image = image_format(&kind(&response)).map(|format| Arc::new(Image::from_bytes(format, response.body)));
+                }
+                BodyView::Image => self.image = image_format(&kind(&outcome.response)).map(|format| Arc::new(Image::from_bytes(format, body.clone()))),
             }
         }
+        self.response.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.grid.update(cx, |table, cx| {
+            *table.delegate_mut() = grid;
+            table.refresh(cx);
+        });
     }
 
     pub fn response_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -246,14 +241,15 @@ impl Roundtrip {
         let muted = cx.theme().muted_foreground;
         let passed = outcome.checks.iter().filter(|(_, c)| c.ok).count();
         let checks: SharedString = if outcome.checks.is_empty() { t("断言") } else { format!("{} {passed}/{}", t("断言"), outcome.checks.len()).into() };
-        let tabs = [ResTab::Body, ResTab::Headers, ResTab::Asserts, ResTab::Time];
-        let bar = TabBar::new("response-tabs").segmented().small().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
+        let tabs = [ResTab::Body, ResTab::Headers, ResTab::Request, ResTab::Asserts, ResTab::Time];
+        let bar = TabBar::new("response-tabs").segmented().small().max_w_full().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), t("实际请求"), checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
             this.res_tab = tabs[*ix];
             cx.notify();
         }));
         let content = match self.res_tab {
-            ResTab::Body => self.body_view(response, cx).into_any_element(),
+            ResTab::Body => self.body_view(outcome, cx).into_any_element(),
             ResTab::Headers => list("response-headers", response.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)), cx).into_any_element(),
+            ResTab::Request => self.sent_view(&outcome.sent, cx).into_any_element(),
             ResTab::Asserts if outcome.checks.is_empty() => empty(t("还没有断言"), t("在左侧“断言”里添加，每次发送都会自动检查。"), cx).into_any_element(),
             ResTab::Asserts => list(
                 "checks",
@@ -270,7 +266,7 @@ impl Roundtrip {
         };
         frame
             .child(
-                header(cx).justify_between().child(bar).child(
+                header(cx).child(div().flex_1().min_w_0().overflow_hidden().flex().child(bar)).child(
                     h_flex()
                         .gap_2()
                         .pr_1()
@@ -283,11 +279,27 @@ impl Roundtrip {
             .child(div().flex_1().min_h_0().child(content))
     }
 
-    fn body_view(&self, response: &Response, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 变量替换以后真正发出去的内容，包括自动补上的请求头。
+    fn sent_view(&self, sent: &Sent, cx: &App) -> impl IntoElement {
+        let body: String = sent.body.chars().take(20_000).collect();
+        let clipped = body.len() < sent.body.len();
+        v_flex()
+            .id("sent-request")
+            .size_full()
+            .overflow_y_scroll()
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(row(cx).child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(sent.line.clone())))
+            .children(sent.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)))
+            .when(!body.is_empty(), |e| e.child(div().flex_shrink_0().px_3().py_2().child(body)))
+            .when(clipped, |e| e.child(div().px_3().pb_2().text_color(cx.theme().muted_foreground).child(t("内容较长，只显示开头"))))
+    }
+
+    fn body_view(&self, outcome: &Outcome, cx: &mut Context<Self>) -> impl IntoElement {
+        let response = &outcome.response;
         if response.body.is_empty() {
             return empty(t("没有响应体"), t("服务端没有返回内容。"), cx);
         }
-        let list = views(response);
+        let list = outcome.views;
         let names = list.iter().map(|v| match v {
             BodyView::Pretty => t("格式化"),
             BodyView::Table => t("表格"),

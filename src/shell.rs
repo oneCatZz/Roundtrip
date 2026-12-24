@@ -180,7 +180,15 @@ impl Roundtrip {
     fn history_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let small = px(self.settings.ui.size - 1.);
-        v_flex().id("history-list").size_full().overflow_y_scroll().when(self.history.is_empty(), |e| e.child(div().p_2().text_color(muted).child(t("发送过的请求会出现在这里。")))).children(self.history.iter().enumerate().map(|(ix, visit)| {
+        let visits: Vec<_> = self.history.iter().enumerate().filter(|(_, visit)| self.found(visit.id, cx)).collect();
+        let hint = if self.history.is_empty() {
+            Some(t("发送过的请求会出现在这里。"))
+        } else if visits.is_empty() {
+            Some(t("没有匹配的请求。"))
+        } else {
+            None
+        };
+        v_flex().id("history-list").size_full().overflow_y_scroll().children(hint.map(|hint| div().p_2().text_color(muted).child(hint))).children(visits.into_iter().map(|(ix, visit)| {
             let id = visit.id;
             let (label, color) = match visit.result {
                 Ok(status) => (status.to_string().into(), status_color(status, cx)),
@@ -207,6 +215,9 @@ impl Roundtrip {
         let size = self.settings.ui.size;
         if self.ws.endpoints.is_empty() {
             return div().p_2().text_color(cx.theme().muted_foreground).child(t("还没有接口。")).into_any_element();
+        }
+        if self.tree.read(cx).entry(0).is_none() {
+            return div().p_2().text_color(cx.theme().muted_foreground).child(t("没有匹配的请求。")).into_any_element();
         }
         tree(&self.tree, move |ix, entry, _, _, cx| {
             let item = entry.item();
@@ -238,6 +249,9 @@ impl Roundtrip {
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         type Act = Rc<dyn Fn(&mut Roundtrip, &mut Window, &mut Context<Roundtrip>)>;
         let mut entries: Vec<(SharedString, Glyph, Act)> = vec![];
+        // 接口排在最前面，和 entries 的开头一一对应
+        let vars = self.vars();
+        let words: Rc<Vec<SharedString>> = Rc::new(self.ws.endpoints.iter().map(|e| Self::search_text(&e.endpoint, &vars).into()).collect());
         for saved in &self.ws.endpoints {
             let id = saved.id;
             entries.push((format!("{}  {}", saved.endpoint.badge(), saved.endpoint.name).into(), Glyph::ArrowRightLeft, Rc::new(move |this, window, cx| this.select(id, window, cx))));
@@ -267,14 +281,14 @@ impl Roundtrip {
             if first.replace(false) {
                 state.update(cx, |s, cx| s.focus(window, cx));
             }
-            let (state, entries, view) = (state.clone(), entries.clone(), view.clone());
+            let (state, entries, words, view) = (state.clone(), entries.clone(), words.clone(), view.clone());
             dialog.close_button(false).p_0().w(px(560.)).margin_top(px(90.)).content(move |content, _, _| {
                 let (list, view) = (entries.clone(), view.clone());
                 content.child(
                     Command::new(&state)
                         .bordered(false)
                         .placeholder(t("搜接口或命令"))
-                        .items(entries.iter().map(|(label, icon, _)| CommandItem::new().label(label.clone()).icon(icon.clone())))
+                        .items(entries.iter().enumerate().map(|(ix, (label, icon, _))| CommandItem::new().label(label.clone()).icon(icon.clone()).keywords(words.get(ix).cloned())))
                         .on_confirm(move |index, window, cx| {
                             window.close_dialog(cx);
                             let Some((_, _, act)) = list.get(index.row).cloned() else { return };
@@ -307,7 +321,7 @@ impl Roundtrip {
                 let folder = folder.read(cx).value().split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
                 view.update(cx, |this, cx| {
                     let Some(id) = id else {
-                        let endpoint = Endpoint { name: text, folder, protocol: protocol.get(), method: "GET".into(), url: "{{base}}/".into(), ..Default::default() };
+                        let endpoint = Endpoint { name: text, folder, protocol: protocol.get(), method: "GET".into(), ..Default::default() };
                         this.add_all(vec![endpoint], window, cx);
                         return;
                     };

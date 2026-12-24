@@ -16,6 +16,7 @@
 未分类=Unsorted
 默认=Default
 还没有接口。=No requests yet.
+没有匹配的请求。=No matching requests.
 发送过的请求会出现在这里。=Requests you send appear here.
 没有打开的请求=No open request
 从左侧选一个，或者新建。=Pick one on the left, or create a new one.
@@ -92,6 +93,7 @@
 可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。=You can reference a {{variable}}. Secrets typed here go to the system keychain, not the collection file.
 响应体=Body
 响应头=Headers
+实际请求=Request
 耗时=Timing
 还没有响应=No response yet
 点“发送”，或按 {}=Press Send, or {}
@@ -143,7 +145,6 @@
 重命名=Rename
 删除环境=Delete environment
 删除变量=Delete variable
-内置变量 {{demo}} 指向程序自带的示例服务：{}=The built-in variable {{demo}} points to the bundled sample service: {}
 例如 预发=For example, Staging
 重命名环境=Rename environment
 已经有同名的环境=An environment with this name already exists
@@ -179,8 +180,8 @@
 主字体=Primary
 回退字体=Fallbacks
 系统默认=System default
-添加字体名=Add a font
-本机可用的字体=Fonts on this computer
+添加字体=Add a font
+搜索字体=Search fonts
 本机没有=not installed
 本机没有，会用回退字体=Not installed, a fallback is used
 {} 提前一位=Move {} earlier

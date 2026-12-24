@@ -13,8 +13,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-        input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        select::{SearchableVec, Select, SelectEvent, SelectState},
         slider::{Slider, SliderEvent, SliderState},
         tab::TabBar,
         *,
@@ -23,24 +22,22 @@ use gpui_kit::{
     *,
 };
 
+/// 可以搜索的字体下拉。
+type FontSelect = SelectState<SearchableVec<SharedString>>;
+
 /// 设置页里有自己状态的控件。
 pub struct Prefs {
     accent: Entity<ColorPickerState>,
     base: Entity<ColorPickerState>,
     strength: Entity<SliderState>,
-    main: [Entity<InputState>; 2],
-    add: [Entity<InputState>; 2],
+    main: [Entity<FontSelect>; 2],
+    add: [Entity<FontSelect>; 2],
     size: [Entity<SliderState>; 2],
     _events: Vec<Subscription>,
 }
 
-const SUGGESTED: [&[&str]; 2] = [
-    &["PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Microsoft YaHei UI", "Segoe UI", "HarmonyOS Sans SC", "Noto Sans SC", "Noto Sans CJK SC", "Inter"],
-    &["SF Mono", "Menlo", "Monaco", "Cascadia Code", "Consolas", "JetBrains Mono", "Fira Code", "IBM Plex Mono", "Sarasa Mono SC", "Maple Mono", "DejaVu Sans Mono", "Noto Sans SC"],
-];
-
 impl Prefs {
-    pub fn new(settings: &Settings, window: &mut Window, cx: &mut Context<Roundtrip>) -> Self {
+    pub fn new(settings: &Settings, fonts: &[String], window: &mut Window, cx: &mut Context<Roundtrip>) -> Self {
         let picker = |hex: &str, window: &mut Window, cx: &mut Context<Roundtrip>| {
             let color = theme::hex(hex);
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(color))
@@ -49,9 +46,14 @@ impl Prefs {
         let slider = |min: f32, max: f32, step: f32, value: f32, cx: &mut Context<Roundtrip>| cx.new(|_| SliderState::new().min(min).max(max).step(step).default_value(value));
         let strength = slider(0., 40., 1., settings.custom.strength, cx);
         let size = [slider(12., 16., 0.5, settings.ui.size, cx), slider(11., 18., 0.5, settings.code.size, cx)];
-        let mut input = |text: &str, hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(t(hint)).default_value(text.to_string()));
-        let main = [input(&settings.ui.main, "系统默认"), input(&settings.code.main, "系统默认")];
-        let add = [input("", "添加字体名"), input("", "添加字体名")];
+        // 以 . 和 @ 开头的是系统内部字体和竖排变体，不列出来
+        let names: Vec<SharedString> = fonts.iter().filter(|f| !f.starts_with(['.', '@'])).map(|f| f.clone().into()).collect();
+        let mut select = |chosen: &str| {
+            let at = names.iter().position(|n| n.eq_ignore_ascii_case(chosen)).map(IndexPath::new);
+            cx.new(|cx| SelectState::new(SearchableVec::<SharedString>::new(names.clone()), at, window, cx).searchable(true))
+        };
+        let main = [select(&settings.ui.main), select(&settings.code.main)];
+        let add = [select(""), select("")];
 
         let mut events = vec![
             cx.subscribe(&accent, |this, _, ColorPickerEvent::Change(color), cx| {
@@ -80,30 +82,20 @@ impl Prefs {
                     this.restyle(cx);
                 }
             }));
-            // 离开输入框或按回车才生效，输入到一半不换字体
-            events.push(cx.subscribe_in(&main[ix], window, move |this, state, event, _, cx| {
-                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    let name = font_name(&state.read(cx).value());
-                    if this.font_prefs(ix).main != name {
-                        this.font_prefs(ix).main = name;
-                        this.restyle(cx);
-                    }
-                }
+            // 清空选择就是回到系统默认
+            events.push(cx.subscribe(&main[ix], move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(name) = event;
+                this.font_prefs(ix).main = name.as_ref().map(|n| n.to_string()).unwrap_or_default();
+                this.restyle(cx);
             }));
-            events.push(cx.subscribe_in(&add[ix], window, move |this, state, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let name = font_name(&state.read(cx).value());
-                    state.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.add_fallback(ix, name, cx);
-                }
+            events.push(cx.subscribe_in(&add[ix], window, move |this, state, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                let SelectEvent::Confirm(Some(name)) = event else { return };
+                this.add_fallback(ix, name.to_string(), cx);
+                state.update(cx, |s, cx| s.set_selected_index(None, window, cx));
             }));
         }
         Self { accent, base, strength, main, add, size, _events: events }
     }
-}
-
-fn font_name(text: &str) -> String {
-    text.trim().chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 fn hex_text(color: Hsla) -> String {
@@ -149,7 +141,7 @@ impl Roundtrip {
         self.settings.lang = lang;
         i18n::set(lang);
         // 输入框的占位文字是创建时写进去的，要逐个换掉
-        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.new_var, t("变量名")), (&self.prefs.main[0], t("系统默认")), (&self.prefs.main[1], t("系统默认")), (&self.prefs.add[0], t("添加字体名")), (&self.prefs.add[1], t("添加字体名"))];
+        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.new_var, t("变量名"))];
         for (state, hint) in hints {
             state.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         }
@@ -163,7 +155,7 @@ impl Roundtrip {
         let fresh = Settings::default();
         let old = std::mem::take(&mut self.settings);
         self.settings = Settings { light: fresh.light, dark: fresh.dark, mode: fresh.mode, custom: fresh.custom, ui: fresh.ui, code: fresh.code, ligatures: fresh.ligatures, ..old };
-        self.prefs = Prefs::new(&self.settings, window, cx);
+        self.prefs = Prefs::new(&self.settings, &self.fonts, window, cx);
         self.restyle(cx);
     }
 
@@ -282,29 +274,8 @@ impl Roundtrip {
         let muted = cx.theme().muted_foreground;
         let has = |name: &str| self.fonts.iter().any(|f| f.eq_ignore_ascii_case(name));
         let label = |text: SharedString| div().w(px(72.)).flex_shrink_0().pt(px(5.)).text_color(muted).child(text);
-        let menu = |id: &'static str, main: bool, cx: &mut Context<Self>| {
-            let view = cx.entity();
-            // 只列本机装了的
-            let names: Vec<&'static str> = SUGGESTED[ix].iter().copied().filter(|n| has(n)).collect();
-            Button::new((id, ix)).ghost().small().icon(IconName::ChevronDown).tooltip(t("本机可用的字体")).dropdown_menu(move |menu, _, _| {
-                let pick = |name: &'static str, label: SharedString| {
-                    let view = view.clone();
-                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            if main {
-                                this.font_prefs(ix).main = name.into();
-                                this.prefs.main[ix].clone().update(cx, |s, cx| s.set_value(name, window, cx));
-                                this.restyle(cx);
-                            } else {
-                                this.add_fallback(ix, name.into(), cx);
-                            }
-                        })
-                    })
-                };
-                let menu = if main { menu.item(pick("", t("系统默认"))) } else { menu };
-                names.iter().fold(menu, |menu, name| menu.item(pick(name, (*name).into())))
-            })
-        };
+        let select = |state: &Entity<FontSelect>, name: SharedString, hint: SharedString| Select::new(state).small().placeholder(hint).search_placeholder(t("搜索字体")).accessibility_label(name);
+        let main = if prefs.main.is_empty() { t("系统默认") } else { prefs.main.clone().into() };
         let chips = prefs.fallbacks.iter().enumerate().map(|(at, name)| {
             let key = ix * 100 + at;
             h_flex()
@@ -343,11 +314,10 @@ impl Roundtrip {
             .child(
                 line()
                     .child(label(t("主字体")))
-                    .child(div().w(px(230.)).child(Input::new(&self.prefs.main[ix]).small().aria_label(t("主字体"))))
-                    .child(menu("main-font", true, cx))
+                    .child(div().w(px(230.)).child(select(&self.prefs.main[ix], t("主字体"), main).cleanable(true)))
                     .when(!prefs.main.is_empty() && !has(&prefs.main), |e| e.child(div().pt(px(5.)).text_color(cx.theme().yellow).child(t("本机没有，会用回退字体")))),
             )
-            .child(line().child(label(t("回退字体"))).child(h_flex().flex_1().min_w_0().flex_wrap().gap_2().children(chips).child(div().w(px(130.)).child(Input::new(&self.prefs.add[ix]).small().aria_label(t("添加字体名")))).child(menu("more-fonts", false, cx))))
+            .child(line().child(label(t("回退字体"))).child(h_flex().flex_1().min_w_0().flex_wrap().gap_2().children(chips).child(div().w(px(180.)).child(select(&self.prefs.add[ix], t("添加字体"), t("添加字体"))))))
             .child(
                 line()
                     .items_center()

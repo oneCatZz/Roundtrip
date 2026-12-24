@@ -23,6 +23,13 @@ pub struct Request {
     pub body: String,
 }
 
+/// 实际发出的内容：请求行、包含默认值的全部请求头和请求体。
+pub struct Sent {
+    pub line: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Phase {
     Dns,
@@ -131,32 +138,42 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     let chunked = find(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let length = find(&headers, "content-length").and_then(|v| v.parse::<usize>().ok());
     let empty = status == 204 || status == 304 || request.method == "HEAD";
-    let body = loop {
+    if !empty && !chunked && length.is_some_and(|n| n > MAX_BODY) {
+        return Err("响应超过 20 MB，已停止读取".into());
+    }
+    // 分块的边收边拆，已经拆好的不再重复解析；其余的直接收进 body
+    let mut body = if chunked { Vec::new() } else { std::mem::take(&mut data) };
+    loop {
         if empty {
-            break Vec::new();
+            body.clear();
+            break;
         }
         if chunked {
-            if let Some(body) = decode_chunks(&data)? {
-                break body;
+            if drain_chunks(&mut data, &mut body)? {
+                break;
             }
         } else if let Some(length) = length
-            && data.len() >= length
+            && body.len() >= length
         {
-            data.truncate(length);
-            break data;
+            body.truncate(length);
+            break;
         }
-        if data.len() > MAX_BODY {
+        if data.len() + body.len() > MAX_BODY {
             return Err("响应超过 20 MB，已停止读取".into());
         }
         match stream.read(&mut chunk) {
-            Ok(n) if n > 0 => data.extend_from_slice(&chunk[..n]),
+            Ok(n) if n > 0 => {
+                let target = if chunked { &mut data } else { &mut body };
+                target.extend_from_slice(&chunk[..n]);
+            }
             // 没有声明长度时，断开就是结尾
-            Ok(_) if !chunked && length.is_none() => break data,
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !chunked && length.is_none() => break data,
+            Ok(_) if !chunked && length.is_none() => break,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof && !chunked && length.is_none() => break,
             Ok(_) => return Err("连接提前断开，响应不完整".into()),
             Err(e) => return Err(format!("读取响应失败：{}", explain(&e))),
         }
-    };
+    }
+    body.shrink_to_fit();
     lap(Phase::Download);
     Ok(Response { status, reason, headers, body, timing })
 }
@@ -233,30 +250,38 @@ fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((secure, host.to_string(), port, path))
 }
 
-fn encode(r: &Request, target: &Target) -> Result<Vec<u8>, String> {
-    let Target { secure, host, port, path } = target;
+/// 补上默认值以后的全部请求头，发送和展示都用它。
+fn full_headers(r: &Request, target: &Target) -> Vec<(String, String)> {
+    let Target { secure, host, port, .. } = target;
     let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     let host = if *port == if *secure { 443 } else { 80 } { host } else { format!("{host}:{port}") };
-    let mut head = format!("{} {path} HTTP/1.1\r\n", r.method);
-    let mut put = |k: &str, v: &str| {
+    let defaults = [("Host", host.as_str()), ("User-Agent", "Roundtrip/0.1"), ("Accept", "*/*"), ("Accept-Encoding", "identity"), ("Connection", "close")];
+    let mut headers: Vec<_> = defaults.into_iter().filter(|(k, _)| find(&r.headers, k).is_none()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    headers.extend(r.headers.iter().cloned());
+    if (!r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")) && find(&r.headers, "Content-Length").is_none() {
+        headers.push(("Content-Length".into(), r.body.len().to_string()));
+    }
+    headers
+}
+
+fn request_line(r: &Request, target: &Target) -> String {
+    format!("{} {} HTTP/1.1", r.method, target.path)
+}
+
+pub fn sent(r: Request) -> Result<Sent, String> {
+    let (secure, host, port, path) = split_url(&r.url)?;
+    let target = Target { secure, host, port, path };
+    Ok(Sent { line: request_line(&r, &target), headers: full_headers(&r, &target), body: r.body })
+}
+
+fn encode(r: &Request, target: &Target) -> Result<Vec<u8>, String> {
+    let mut head = format!("{}\r\n", request_line(r, target));
+    for (k, v) in full_headers(r, target) {
         // 防止换行混进请求头
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_graphic() && b != b':') || v.contains(['\r', '\n']) {
             return Err(format!("请求头 {k} 无效"));
         }
         head.push_str(&format!("{k}: {v}\r\n"));
-        Ok(())
-    };
-    let defaults = [("Host", host.as_str()), ("User-Agent", "Roundtrip/0.1"), ("Accept", "*/*"), ("Accept-Encoding", "identity"), ("Connection", "close")];
-    for (k, v) in defaults {
-        if find(&r.headers, k).is_none() {
-            put(k, v)?;
-        }
-    }
-    for (k, v) in &r.headers {
-        put(k, v)?;
-    }
-    if (!r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")) && find(&r.headers, "Content-Length").is_none() {
-        put("Content-Length", &r.body.len().to_string())?;
     }
     head.push_str("\r\n");
     let mut out = head.into_bytes();
@@ -279,22 +304,10 @@ fn parse_head(head: &str) -> Result<Head, String> {
 }
 
 /// 数据还没收全时返回 `None`。
-fn decode_chunks(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
-        let size = std::str::from_utf8(&data[..end]).ok().and_then(|s| usize::from_str_radix(s.split(';').next()?.trim(), 16).ok());
-        let size = size.filter(|s| *s <= MAX_BODY).ok_or("分块长度无效")?;
-        data = &data[end + 2..];
-        if size == 0 {
-            return Ok(Some(out));
-        }
-        if data.len() < size + 2 {
-            return Ok(None);
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
-    }
+#[cfg(test)]
+fn decode_chunks(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let (mut raw, mut out) = (data.to_vec(), vec![]);
+    Ok(drain_chunks(&mut raw, &mut out)?.then_some(out))
 }
 
 // ---- 长连接：WebSocket 和 SSE ----

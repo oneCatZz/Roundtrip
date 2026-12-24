@@ -149,7 +149,7 @@ impl Roundtrip {
         });
         let rows: Vec<_> = rows.collect();
         v_flex().size_full().child(head).child(
-            v_flex().id("envs").flex_1().min_h_0().overflow_scroll().child(titles).children(rows).child(div().px_6().py_3().text_color(muted).child(tf("内置变量 {{demo}} 指向程序自带的示例服务：{}", &[&self.demo]))),
+            v_flex().id("envs").flex_1().min_h_0().overflow_scroll().child(titles).children(rows),
         )
     }
 

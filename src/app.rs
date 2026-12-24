@@ -1,7 +1,7 @@
 //! 应用状态和操作；界面分在 shell、request、response、pages、settings 几个文件里。
 
 use crate::{
-    http::{self, Event, Live, Response},
+    http::{self, Event, Live, Response, Sent},
     i18n::{t, tf, tr},
     import,
     model::{self, Assert, Auth, AuthKind, Checked, Endpoint, Op, Pair, Protocol, Vars},
@@ -73,6 +73,7 @@ pub enum ReqTab {
 pub enum ResTab {
     Body,
     Headers,
+    Request,
     Asserts,
     Time,
 }
@@ -88,6 +89,9 @@ pub enum BodyView {
 
 /// 一次完成的请求，以及当时的断言结果。
 pub struct Outcome {
+    pub sent: Sent,
+    /// 可用的查看方式；判断要读完整个响应体，所以收到时算好。
+    pub views: &'static [BodyView],
     pub response: Response,
     pub checks: Vec<(Assert, Checked)>,
 }
@@ -145,8 +149,6 @@ pub struct EnvRow {
 }
 
 pub struct Roundtrip {
-    /// 内置示例服务的地址，变量里写 {{demo}}。
-    pub demo: String,
     pub tls: Arc<rustls::ClientConfig>,
     pub settings: Settings,
     pub fonts: Vec<String>,
@@ -202,7 +204,7 @@ pub struct Roundtrip {
 }
 
 impl Roundtrip {
-    pub fn new(demo: String, settings: Settings, fonts: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(settings: Settings, fonts: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t("筛选")));
         let url = cx.new(|cx| InputState::new(window, cx).placeholder(t("输入地址，或粘贴 cURL")));
@@ -215,7 +217,7 @@ impl Roundtrip {
         let (body, variables, response) = (editor("json", window, cx), editor("json", window, cx), editor("json", window, cx));
         let source = editor("text", window, cx);
         let grid = cx.new(|cx| TableState::new(crate::response::Grid::default(), window, cx).sortable(false).col_movable(false));
-        let prefs = Prefs::new(&settings, window, cx);
+        let prefs = Prefs::new(&settings, &fonts, window, cx);
 
         let edited = |this: &mut Self, _: Entity<EditorState>, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
@@ -260,7 +262,6 @@ impl Roundtrip {
         // 提示要等窗口建好才能弹，所以载入集合放到下一轮
         cx.defer_in(window, |this, window, cx| this.enter_workspace(window, cx));
         Self {
-            demo,
             tls: http::tls_config(),
             settings,
             fonts,
@@ -311,7 +312,7 @@ impl Roundtrip {
 
     // ---- 工作区 ----
 
-    /// 打开集合文件夹；全新的文件夹放入示例。
+    /// 打开集合文件夹，没有就建一个空的。
     pub fn enter_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exchanges.clear();
         self.streams.clear();
@@ -319,11 +320,8 @@ impl Roundtrip {
         self.history.clear();
         (self.open, self.current) = (vec![], None);
         self.ws = Workspace::open(&self.settings.workspace);
-        if !self.ws.root.join("collections").exists() && self.ws.broken.is_empty() {
-            self.seed();
-            let saved = self.ws.endpoints.iter().map(|e| e.id).collect::<Vec<_>>().into_iter().try_for_each(|id| self.ws.save(id)).and_then(|_| self.ws.save_envs());
-            self.report(saved, window, cx);
-        }
+        let created = std::fs::create_dir_all(self.ws.root.join("collections"));
+        self.report(created, window, cx);
         if self.ws.envs.is_empty() {
             self.ws.envs.push(Env { name: t("默认").to_string(), vars: Vars::new() });
         }
@@ -341,64 +339,6 @@ impl Roundtrip {
         }
     }
 
-    fn seed(&mut self) {
-        let accept = |kind: &str| vec![Pair::new("Accept", kind)];
-        let json = || vec![Pair::new("Content-Type", "application/json")];
-        let bearer = || Auth { kind: AuthKind::Bearer, name: String::new(), secret: "{{token}}".into() };
-        let assert = |source: &str, op, expect: &str| Assert { source: source.into(), op, expect: expect.into() };
-        let base = |folder: &str, name: &str, method: &str, path: &str| Endpoint { folder: folder.into(), name: name.into(), method: method.into(), url: format!("{{{{base}}}}{path}"), ..Default::default() };
-        let list = [
-            Endpoint {
-                params: vec![Pair::new("status", "brewing"), Pair::new("limit", "20"), Pair { on: false, ..Pair::new("table", "7") }],
-                headers: accept("application/json"),
-                auth: bearer(),
-                asserts: vec![assert("status", Op::Eq, "200"), assert("$.data[0].id", Op::Exists, ""), assert("time", Op::Lt, "800"), assert("$.total", Op::Eq, "2")],
-                ..base("订单", "订单列表", "GET", "/orders")
-            },
-            Endpoint {
-                headers: json(),
-                auth: bearer(),
-                body: "{\n  \"table\": 7,\n  \"items\": [\n    { \"menuId\": 1, \"qty\": 2 },\n    { \"menuId\": 3, \"qty\": 1 }\n  ]\n}".into(),
-                asserts: vec![assert("status", Op::Eq, "201"), assert("$.total", Op::Eq, "72")],
-                ..base("订单", "创建订单", "POST", "/orders")
-            },
-            Endpoint {
-                headers: json(),
-                auth: bearer(),
-                body: "{\n  \"status\": \"done\"\n}".into(),
-                asserts: vec![assert("status", Op::Eq, "200"), assert("$.status", Op::Eq, "done")],
-                ..base("订单", "更新订单状态", "PATCH", "/orders/ord_1042")
-            },
-            Endpoint { auth: bearer(), asserts: vec![assert("status", Op::Eq, "204")], ..base("订单", "取消订单", "DELETE", "/orders/ord_1042") },
-            Endpoint { protocol: Protocol::Ws, body: "{ \"type\": \"subscribe\", \"table\": 7 }".into(), ..base("实时", "订单推送", "GET", "/orders/live") },
-            Endpoint { protocol: Protocol::Sse, ..base("实时", "后厨事件", "GET", "/kitchen/events") },
-            Endpoint {
-                headers: accept("text/csv"),
-                auth: bearer(),
-                asserts: vec![assert("status", Op::Eq, "200"), assert("header:content-type", Op::Contains, "csv")],
-                ..base("文件", "导出订单 CSV", "GET", "/orders/export")
-            },
-            Endpoint { asserts: vec![assert("header:content-type", Op::Contains, "image")], ..base("文件", "菜品图片", "GET", "/menu/1/photo") },
-            Endpoint {
-                params: vec![Pair::new("category", "coffee")],
-                asserts: vec![assert("status", Op::Eq, "200"), assert("header:content-type", Op::Contains, "json")],
-                ..base("菜单", "菜单列表", "GET", "/menu")
-            },
-            Endpoint {
-                protocol: Protocol::Graphql,
-                body: "query Overview($day: String!) {\n  shop(day: $day) {\n    name\n    openOrders\n    revenue\n  }\n}".into(),
-                variables: "{\n  \"day\": \"2026-12-23\"\n}".into(),
-                asserts: vec![assert("$.data.shop.name", Op::Exists, "")],
-                ..base("菜单", "店铺概览", "POST", "/graphql")
-            },
-        ];
-        for endpoint in list {
-            self.ws.add(endpoint);
-        }
-        let vars = |base: &str, token: &str| Vars::from([("base".into(), base.into()), ("token".into(), token.into())]);
-        self.ws.envs = vec![Env { name: "本机示例".into(), vars: vars("{{demo}}", "sample_access_token") }, Env { name: "生产".into(), vars: vars("https://api.example.com", "") }];
-    }
-
     /// 出错就提示；钥匙串不可用只提示一次。
     pub fn report(&mut self, result: std::io::Result<()>, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = result {
@@ -414,15 +354,31 @@ impl Roundtrip {
         self.ws.get(self.current?)
     }
 
+    /// 搜索时比对的内容：分组、名称、方法、原始地址和替换变量后的地址。
+    pub fn search_text(endpoint: &Endpoint, vars: &Vars) -> String {
+        format!("{} {} {} {} {}", endpoint.folder, endpoint.name, endpoint.badge(), endpoint.url, Self::resolved_url(endpoint, vars)).to_lowercase()
+    }
+
+    /// 是否符合侧边栏的筛选；空格分开的几个词要同时符合。
+    pub fn found(&self, id: usize, cx: &App) -> bool {
+        let query = self.filter.read(cx).value().to_lowercase();
+        if query.trim().is_empty() {
+            return true;
+        }
+        self.ws.get(id).is_some_and(|endpoint| {
+            let text = Self::search_text(endpoint, &self.vars());
+            query.split_whitespace().all(|word| text.contains(word))
+        })
+    }
+
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        let query = self.filter.read(cx).value().trim().to_lowercase();
         let items = self.ws.folders().into_iter().filter_map(|folder| {
             let leaves: Vec<_> = self
                 .ws
                 .endpoints
                 .iter()
                 .filter(|e| e.endpoint.folder == folder)
-                .filter(|e| query.is_empty() || format!("{} {} {}", e.endpoint.name, e.endpoint.url, e.endpoint.badge()).to_lowercase().contains(&query))
+                .filter(|e| self.found(e.id, cx))
                 .map(|e| TreeItem::new(e.id.to_string(), e.endpoint.name.clone()))
                 .collect();
             let label = if folder.is_empty() { t("未分类") } else { folder.clone().into() };
@@ -590,9 +546,10 @@ impl Roundtrip {
         let Some(at) = self.open.iter().position(|o| *o == id) else { return };
         self.flush(cx);
         self.open.remove(at);
-        // 关掉标签也断开它的长连接
-        if let Some(stream) = self.streams.get_mut(&id) {
-            stream.live = None;
+        // 关掉标签就断开长连接，并释放收到的内容；还在发送的让它发完
+        self.streams.remove(&id);
+        if !matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. })) {
+            self.exchanges.remove(&id);
         }
         if self.current == Some(id) {
             self.current = self.open.get(at.min(self.open.len().saturating_sub(1))).copied();
@@ -642,12 +599,7 @@ impl Roundtrip {
     }
 
     pub fn vars(&self) -> Vars {
-        let mut vars = self.ws.envs.get(self.env_index()).map(|e| e.vars.clone()).unwrap_or_default();
-        for value in vars.values_mut() {
-            *value = value.replace("{{demo}}", &self.demo);
-        }
-        vars.insert("demo".into(), self.demo.clone());
-        vars
+        self.ws.envs.get(self.env_index()).map(|e| e.vars.clone()).unwrap_or_default()
     }
 
     pub fn load_env_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -774,10 +726,15 @@ impl Roundtrip {
                 let status = result.as_ref().map(|o| o.response.status).map_err(|_| ());
                 this.history.insert(0, Visit { id, name: endpoint.name.clone(), result: status, at: clock("%H:%M") });
                 this.history.truncate(50);
-                this.exchanges.insert(id, match result {
-                    Ok(outcome) => Exchange::Done(outcome),
-                    Err(message) => Exchange::Failed(message),
-                });
+                // 等响应时标签已经关了，就不留内容
+                if this.open.contains(&id) {
+                    this.exchanges.insert(id, match result {
+                        Ok(outcome) => Exchange::Done(outcome),
+                        Err(message) => Exchange::Failed(message),
+                    });
+                } else {
+                    this.exchanges.remove(&id);
+                }
                 if this.current == Some(id) {
                     this.show_response(window, cx);
                 }
@@ -795,10 +752,12 @@ impl Roundtrip {
         let request = Self::build(endpoint, &vars);
         let (tls, asserts) = (self.tls.clone(), endpoint.asserts.clone());
         cx.background_spawn(async move {
-            let response = http::send(&request?, tls)?;
-            let json = serde_json::from_slice(&response.body).ok();
+            let request = request?;
+            let response = http::send(&request, tls)?;
+            // 有断言用到 JSON 路径才解析整个响应体
+            let json = asserts.iter().any(|a| a.source.trim().starts_with('$')).then(|| serde_json::from_slice(&response.body).ok()).flatten();
             let checks = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
-            Ok(Outcome { response, checks })
+            Ok(Outcome { sent: http::sent(request)?, views: crate::response::views(&response), response, checks })
         })
     }
 

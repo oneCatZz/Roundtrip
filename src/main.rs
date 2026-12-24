@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod app;
+#[cfg(test)]
 mod demo;
 mod http;
 mod i18n;
@@ -40,7 +41,6 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    let demo = demo::start();
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         let settings = store::Settings::load();
@@ -75,7 +75,7 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Roundtrip");
-            cx.new(|cx| Roundtrip::new(demo, settings, fonts, window, cx))
+            cx.new(|cx| Roundtrip::new(settings, fonts, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
