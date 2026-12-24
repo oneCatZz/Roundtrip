@@ -63,16 +63,22 @@ jobs:
         if: runner.os == 'Windows'
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }}
-          cp target/${{ matrix.target }}/release/roundtrip.exe "dist/Roundtrip-$VERSION-${{ matrix.name }}.exe"
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: 启动检查（Windows）
+      - name: 制作安装程序（Windows）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $exe = (Get-ChildItem dist/*.exe).FullName
-          $app = Start-Process $exe -PassThru
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" "/DSource=$PWD\target\${{ matrix.target }}\release\roundtrip.exe" "/O$PWD\dist" "/FRoundtrip-$env:VERSION-${{ matrix.name }}-setup" assets\installer.iss
+          if ($LASTEXITCODE) { throw "制作安装程序失败，代码 $LASTEXITCODE" }
+
+      - name: 安装并启动检查（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Start-Process (Get-ChildItem dist/*-setup.exe).FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($setup.ExitCode) { throw "安装失败，代码 $($setup.ExitCode)" }
+          $app = Start-Process "$env:LOCALAPPDATA\Programs\Roundtrip\Roundtrip.exe" -PassThru
           Start-Sleep 12
           $app.Refresh()
           if ($app.HasExited) { throw "程序启动后退出，代码 $($app.ExitCode)" }
@@ -141,7 +147,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<'EOF'
-          - Windows：下载 `.exe`，直接运行，不用安装。
+          - Windows：下载 `setup.exe`，按提示安装，不需要管理员权限。
           - Mac（M 系列芯片）：下载 `macos-arm64.dmg`；Intel 芯片下载 `macos-x64.dmg`。
 
           安装包没有购买代码签名证书，系统第一次打开时会提示来源未知。

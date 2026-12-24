@@ -4,7 +4,7 @@
 
 ## 下载
 
-在 Releases 页面下载：Windows 是单个 `.exe`，双击运行；Mac 是 `.dmg`，M 系列芯片选 `arm64`，Intel 选 `x64`。安装包没有代码签名，系统第一次打开时会提示来源未知。
+在 Releases 页面下载：Windows 是 `setup.exe` 安装程序，会建好开始菜单和桌面快捷方式，不需要管理员权限；Mac 是 `.dmg`，M 系列芯片选 `arm64`，Intel 选 `x64`。安装包没有代码签名，系统第一次打开时会提示来源未知。
 
 ## 能做什么
 
@@ -13,8 +13,6 @@
 - 导入 cURL、Postman 集合、OpenAPI（JSON / YAML）；导出 cURL
 - 响应按格式化、表格、原文、十六进制或图片查看，可以存到本地
 - 八套配色加自定义，界面字体和代码字体分开设置，中英文界面
-
-第一次打开会放入一组示例，它们请求的是程序自带的示例服务，只监听本机。
 
 ## 文件放在哪里
 
@@ -49,7 +47,7 @@ macOS 需要 Xcode 命令行工具，Windows 需要 Visual Studio 生成工具�
 | `model.rs` `store.rs` `secrets.rs` | 接口模型、文件读写、钥匙串 |
 | `import.rs` | 导入和导出 |
 | `theme.rs` `i18n.rs` `en.txt` | 配色字体、界面语言 |
-| `demo.rs` | 本机示例服务 |
+| `demo.rs` | 测试用的本机服务，不进正式程序 |
 
 `driver` 功能只用于自动化检查，发布时不要打开。
 
