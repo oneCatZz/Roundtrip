@@ -2,6 +2,7 @@
 
 use crate::{
     app::*,
+    history::Visit,
     i18n::{t, tf, tr},
     import,
     model::{Endpoint, Protocol},
@@ -15,7 +16,7 @@ use gpui_kit::{
         dialog::DialogButtonProps,
         input::{Editor, EditorState, Input, InputState},
         list::ListItem,
-        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         notification::{Notification, NotificationType},
         tab::{Tab, TabBar},
         tree::tree,
@@ -24,7 +25,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 impl Render for Roundtrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -44,6 +45,10 @@ impl Render for Roundtrip {
             },
             Page::Envs => {
                 let content = self.envs_page(cx).into_any_element();
+                self.sheet(content, cx).into_any_element()
+            },
+            Page::Cookies => {
+                let content = self.cookies_page(cx).into_any_element();
                 self.sheet(content, cx).into_any_element()
             },
             Page::Settings => {
@@ -70,6 +75,7 @@ impl Render for Roundtrip {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.go(Page::Settings, cx)))
+            .on_action(cx.listener(|this, _: &FindInResponse, window, cx| this.focus_find(window, cx)))
             .child(self.title_bar(cx))
             .child(h_flex().flex_1().min_h_0().items_stretch().when(self.settings.sidebar, |e| e.child(self.side(cx))).child(content))
     }
@@ -95,16 +101,26 @@ impl Roundtrip {
         let selected = self.open.iter().position(|id| Some(*id) == self.current && self.page == Page::Request);
         let tabs = self.open.iter().filter_map(|&id| {
             let endpoint = self.ws.get(id)?;
+            let active = self.current == Some(id) && self.page == Page::Request;
+            let (radius, group) = (cx.theme().radius, SharedString::from(format!("open-tab-{id}")));
+            // 有的主题里标签底色和标题栏一样，所以自己铺一层，和侧栏的选中项同色
+            let fill = active.then(|| div().absolute().inset_0().rounded(radius).bg(theme::selected(cx.theme())));
+            let name = div().min_w_0().truncate().when(!active, |e| e.text_color(cx.theme().muted_foreground)).child(endpoint.name.clone());
+            // 鼠标移到标签上才显示；位置一直留着，标签宽度不会跳
+            let close = div().flex_shrink_0().ml_1().mr(px(-8.)).invisible().group_hover(group.clone(), |e| e.visible()).child(
+                Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close(id, window, cx);
+                })),
+            );
             Some(
                 Tab::new()
                     .aria_label(endpoint.name.clone())
-                    .child(h_flex().min_w_0().gap_2().child(badge(endpoint.badge(), cx).flex_shrink_0()).child(div().min_w_0().truncate().child(endpoint.name.clone())))
-                    .suffix(div().pr_1().child(
-                        Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close(id, window, cx);
-                        })),
-                    )),
+                    .group(group)
+                    .rounded(radius)
+                    .children(fill)
+                    .child(h_flex().min_w_0().gap_2().child(badge(endpoint.badge(), cx).flex_shrink_0()).child(name))
+                    .child(close),
             )
         });
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
@@ -163,8 +179,8 @@ impl Roundtrip {
                 .gap_2()
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
-                .hover(|e| e.bg(cx.theme().accent))
-                .when(active, |e| e.bg(accent.opacity(0.12)).font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |e| e.hover(|e| e.bg(cx.theme().accent)))
+                .when(active, |e| e.bg(theme::selected(cx.theme())).font_weight(FontWeight::SEMIBOLD))
                 .child(Icon::new(icon).size_4().text_color(if active { accent } else { cx.theme().muted_foreground }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
@@ -179,6 +195,7 @@ impl Roundtrip {
             .child(nav("nav-requests", Page::Request, Glyph::ArrowRightLeft, t("请求"), cx))
             .child(nav("nav-tests", Page::Tests, Glyph::CheckCheck, t("测试"), cx))
             .child(nav("nav-envs", Page::Envs, Glyph::Braces, t("环境变量"), cx))
+            .child(nav("nav-cookies", Page::Cookies, Glyph::Cookie, "Cookie".into(), cx))
             .child(
                 h_flex()
                     .mt_3()
@@ -193,42 +210,73 @@ impl Roundtrip {
                     .child(tool("new", Glyph::Plus, t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx)))),
             )
             .child(div().flex_1().min_h_0().child(if self.show_history { self.history_list(cx).into_any_element() } else { self.tree(cx).into_any_element() }))
-            .child(div().mt_2().pt_2().border_t_1().border_color(cx.theme().border).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
+            .child(v_flex().mt_2().pt_2().border_t_1().border_color(cx.theme().border).child(self.project_switch(cx)).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
     }
 
     fn history_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let small = px(self.settings.ui.size - 1.);
-        let visits: Vec<_> = self.history.iter().enumerate().filter(|(_, visit)| self.found(visit.id, cx)).collect();
-        let hint = if self.history.is_empty() {
+        // 同一个接口往往有很多条，只比对一次；接口已经不在了的不显示
+        let mut found = HashMap::new();
+        let visits: Vec<usize> = self.history.visits.iter().enumerate().filter(|(_, v)| v.id != 0 && *found.entry(v.id).or_insert_with(|| self.found(v.id, cx))).map(|(ix, _)| ix).collect();
+        let hint = if self.history.visits.is_empty() {
             Some(t("发送过的请求会出现在这里。"))
         } else if visits.is_empty() {
             Some(t("没有匹配的请求。"))
         } else {
             None
         };
+        let count = visits.len();
+        let head = h_flex()
+            .h(px(28.))
+            .pl_2()
+            .flex_shrink_0()
+            .text_size(small)
+            .text_color(muted)
+            .child(div().flex_1().child(tf("{} 条", &[&count.to_string()])))
+            .child(Button::new("clear-history").ghost().xsmall().label(t("清空")).on_click(cx.listener(|this, _, window, cx| this.clear_history_dialog(window, cx))));
+        let list = uniform_list("history-list", count, cx.processor(move |this, range: std::ops::Range<usize>, _, cx| visits[range].iter().filter_map(|ix| Some(this.visit_row(this.history.visits.get(*ix)?, cx))).collect::<Vec<_>>()));
+        v_flex().size_full().when(!self.history.visits.is_empty(), |e| e.child(head)).children(hint.map(|hint| div().p_2().text_color(muted).child(hint))).child(list.flex_1().min_h_0())
+    }
+
+    fn visit_row(&self, visit: &Visit, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let small = px(self.settings.ui.size - 1.);
+        let (id, key, view) = (visit.id, visit.key, cx.entity());
+        let active = self.past.as_ref().is_some_and(|past| past.visit.key == key) && self.page == Page::Request;
+        let (label, color) = match visit.status {
+            Some(status) => (status.to_string().into(), status_color(status, cx)),
+            None => (t("失败"), cx.theme().red),
+        };
+        h_flex()
+            .id(("visit", key))
+            .w_full()
+            .h(px(28.))
+            .px_2()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .when(!active, |e| e.hover(|e| e.bg(cx.theme().accent)))
+            .when(active, |e| e.bg(theme::selected(cx.theme())))
+            .child(div().min_w(px(32.)).flex_shrink_0().text_size(small).text_color(color).child(label))
+            .child(div().flex_1().min_w_0().truncate().child(visit.name.clone()))
+            .child(div().flex_shrink_0().text_size(small).text_color(cx.theme().muted_foreground).child(visit.when(true)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_visit(key, window, cx)))
+            .context_menu(move |menu, _, cx| Self::side_menu(&view, id, menu, cx))
+    }
+
+    fn clear_history_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
-        v_flex().id("history-list").size_full().overflow_y_scroll().children(hint.map(|hint| div().p_2().text_color(muted).child(hint))).children(visits.into_iter().map(|(ix, visit)| {
-            let (id, view) = (visit.id, view.clone());
-            let (label, color) = match visit.result {
-                Ok(status) => (status.to_string().into(), status_color(status, cx)),
-                Err(()) => (t("失败"), cx.theme().red),
-            };
-            h_flex()
-                .id(("visit", ix))
-                .h(px(28.))
-                .flex_shrink_0()
-                .px_2()
-                .gap_2()
-                .rounded(cx.theme().radius)
-                .cursor_pointer()
-                .hover(|e| e.bg(cx.theme().accent))
-                .child(div().w(px(32.)).text_size(small).text_color(color).child(label))
-                .child(div().flex_1().min_w_0().truncate().child(visit.name.clone()))
-                .child(div().text_size(small).text_color(muted).child(visit.at.clone()))
-                .on_click(cx.listener(move |this, _, window, cx| this.select(id, window, cx)))
-                .context_menu(move |menu, _, cx| Self::side_menu(&view, id, menu, cx))
-        }))
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            alert
+                .title(t("清空历史记录？"))
+                .description(t("当前项目留着的请求和响应都会删除，不能撤销。"))
+                .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("清空")).ok_variant(button::ButtonVariant::Danger).cancel_text(t("取消")))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.clear_history(window, cx));
+                    true
+                })
+        });
     }
 
     fn tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -253,21 +301,43 @@ impl Roundtrip {
                     let view = view.clone();
                     cx.defer(move |cx| view.update(cx, |this, cx| this.mark_tree(cx)));
                 };
-                return row.text_size(px(size - 1.)).on_click(keep).child(div().text_color(cx.theme().muted_foreground).truncate().child(item.label.clone()));
+                let arrow = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
+                return row.text_size(px(size - 1.)).on_click(keep).child(
+                    h_flex()
+                        .gap_1()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(arrow).size_3())
+                        .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+                        .child(item.children.len().to_string()),
+                );
             };
             let active = this.current == Some(id) && this.page == Page::Request;
             let label = badge(endpoint.badge(), cx);
             let view = view.clone();
-            row.text_size(px(size))
-                .when(active, |item| item.bg(theme::accent(cx.theme()).opacity(0.12)))
+            row.pl_4()
+                .text_size(px(size))
+                .when(active, |item| item.bg(cx.theme().list_active))
                 .child(h_flex().gap_2().child(div().w(px(50.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx)))
         })
-        .context_menu(move |_, entry, menu, _, cx| match entry.item().id.parse() {
-            Ok(id) if !entry.is_folder() => Self::side_menu(&target, id, menu, cx),
+        .context_menu(move |_, entry, menu, _, cx| match (entry.item().id.strip_prefix('/'), entry.item().id.parse()) {
+            (Some(folder), _) => Self::group_menu(&target, folder, menu),
+            (_, Ok(id)) => Self::side_menu(&target, id, menu, cx),
             _ => menu,
         })
         .into_any_element()
+    }
+
+    /// 右键一个分组的菜单。
+    fn group_menu(view: &Entity<Self>, folder: &str, menu: PopupMenu) -> PopupMenu {
+        type Act = fn(&mut Roundtrip, String, &mut Window, &mut Context<Roundtrip>);
+        let item = |label: &'static str, act: Act| {
+            let (view, folder) = (view.clone(), folder.to_string());
+            PopupMenuItem::new(t(label)).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, folder.clone(), window, cx)))
+        };
+        menu.item(item("重命名分组", |this, folder, window, cx| this.group_dialog(folder, window, cx)))
+            .separator()
+            .item(item("删除分组", |this, folder, window, cx| this.delete_group_dialog(folder, window, cx)).danger())
     }
 
     // ---- 命令面板 ----
@@ -285,13 +355,19 @@ impl Roundtrip {
         entries.push((t("新建请求"), Glyph::Plus, Rc::new(|this, window, cx| this.edit_dialog(None, window, cx))));
         entries.push((t("导入接口"), Glyph::Import, Rc::new(|this, window, cx| this.import_dialog(window, cx))));
         entries.push((t("粘贴 cURL 新建请求"), Glyph::Import, Rc::new(|this, window, cx| this.paste_curl(window, cx))));
-        entries.push((t("运行批量测试"), Glyph::Play, Rc::new(|this, _, cx| {
+        entries.push((t("运行批量测试"), Glyph::Play, Rc::new(|this, window, cx| {
             this.go(Page::Tests, cx);
             if this.runner.task.is_none() {
-                this.run_tests(cx);
+                this.run_tests(window, cx);
             }
         })));
         entries.push((t("编辑环境变量"), Glyph::Braces, Rc::new(|this, _, cx| this.go(Page::Envs, cx))));
+        entries.push((t("查看 Cookie"), Glyph::Cookie, Rc::new(|this, _, cx| this.go(Page::Cookies, cx))));
+        for project in self.settings.projects.iter().filter(|p| p.path != self.settings.workspace) {
+            let path = project.path.clone();
+            entries.push((tf("切换到项目：{}", &[&project.name]).into(), Glyph::Folder, Rc::new(move |this, window, cx| this.switch_project(path.clone(), window, cx))));
+        }
+        entries.push((t("新建项目"), Glyph::Folder, Rc::new(|this, window, cx| this.project_dialog(None, window, cx))));
         entries.push((t("打开设置"), Glyph::Settings2, Rc::new(|this, _, cx| this.go(Page::Settings, cx))));
         entries.push((t("切换界面语言"), Glyph::Languages, Rc::new(|this, window, cx| this.toggle_lang(window, cx))));
         for name in theme::names(cx.theme().is_dark()) {
@@ -345,7 +421,7 @@ impl Roundtrip {
             Rc::new(move |window, cx| {
                 let text = name.read(cx).value().trim().to_string();
                 let text = if text.is_empty() { t("新请求").to_string() } else { text };
-                let folder = folder.read(cx).value().split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+                let folder = clean_folder(&folder.read(cx).value());
                 view.update(cx, |this, cx| {
                     let Some(id) = id else {
                         let endpoint = Endpoint { name: text, folder, protocol: protocol.get(), method: "GET".into(), ..Default::default() };
@@ -407,6 +483,48 @@ impl Roundtrip {
                 .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("删除")).ok_variant(button::ButtonVariant::Danger).cancel_text(t("取消")))
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| this.delete(id, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn group_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(t("用 / 分层，和已有分组同名会合并")).default_value(folder.clone()));
+        let view = cx.entity();
+        let first = Cell::new(true);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
+            if first.replace(false) {
+                name.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let (input, view, folder) = (name.clone(), view.clone(), folder.clone());
+            alert
+                .title(t("重命名分组"))
+                .description(Input::new(&name).aria_label(t("名称")))
+                .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("保存")).cancel_text(t("取消")))
+                .on_ok(move |_, window, cx| {
+                    let name = clean_folder(&input.read(cx).value());
+                    if name.is_empty() {
+                        window.push_notification(toast(NotificationType::Warning, t("名称不能为空")), cx);
+                        return false;
+                    }
+                    view.update(cx, |this, cx| this.rename_group(&folder, &name, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete_group_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.group(&folder).len().to_string();
+        let label = if folder.is_empty() { t("未分类") } else { folder.clone().into() };
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, folder) = (view.clone(), folder.clone());
+            alert
+                .title(tf("删除分组“{}”？", &[&label]))
+                .description(tf("里面的 {} 个请求和对应的文件会一起删除，不能撤销。", &[&count]))
+                .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("删除")).ok_variant(button::ButtonVariant::Danger).cancel_text(t("取消")))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.delete_group(&folder, window, cx));
                     true
                 })
         });
@@ -478,6 +596,11 @@ impl Roundtrip {
 
 fn cancel_button() -> Button {
     Button::new("dialog-cancel").outline().label(t("取消")).on_click(|_, window, cx| window.close_dialog(cx))
+}
+
+/// 分组名去掉多余的空格和 `/`。
+fn clean_folder(text: &str) -> String {
+    text.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
 
 fn labelled(label: SharedString, control: impl IntoElement, cx: &App) -> Div {

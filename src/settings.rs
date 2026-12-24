@@ -4,8 +4,10 @@ use crate::{
     app::*,
     i18n::{self, t},
     response::json_colors,
-    shell::page_head,
-    store::{FontPrefs, Lang, Mode, Settings},
+    net::{self, Proxy},
+    secrets::Secrets,
+    shell::{page_head, toast},
+    store::{FontPrefs, Lang, Mode, PROXY_KEY, ProxyMode, Settings},
     theme,
 };
 use gpui_kit::{
@@ -13,6 +15,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
         slider::{Slider, SliderEvent, SliderState},
         tab::TabBar,
@@ -33,6 +36,12 @@ pub struct Prefs {
     main: [Entity<FontSelect>; 2],
     add: [Entity<FontSelect>; 2],
     size: [Entity<SliderState>; 2],
+    address: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    skip: Entity<InputState>,
+    timeout: Entity<InputState>,
+    pub scroll: ScrollHandle,
     _events: Vec<Subscription>,
 }
 
@@ -94,7 +103,27 @@ impl Prefs {
                 state.update(cx, |s, cx| s.set_selected_index(None, window, cx));
             }));
         }
-        Self { accent, base, strength, main, add, size, _events: events }
+
+        let net = &settings.network;
+        let input = |value: String, hint: SharedString, window: &mut Window, cx: &mut Context<Roundtrip>| cx.new(|cx| InputState::new(window, cx).placeholder(hint).default_value(value));
+        let address = input(net.address.clone(), "127.0.0.1:7890".into(), window, cx);
+        let user = input(net.user.clone(), t("可以留空"), window, cx);
+        let skip = input(net.skip.clone(), "localhost, 192.168.0.0/16, *.local".into(), window, cx);
+        let password = if net.proxy == ProxyMode::Manual { Secrets::default().get(PROXY_KEY).unwrap_or_default() } else { String::new() };
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(t("可以留空")).masked(true).default_value(password));
+        let timeout = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.len() <= 6 && text.chars().all(|c| c.is_ascii_digit())).default_value(net.timeout.to_string()));
+        for state in [&address, &user, &password, &skip, &timeout] {
+            events.push(cx.subscribe(state, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.read_network(cx);
+                }
+            }));
+        }
+        Self { accent, base, strength, main, add, size, address, user, password, skip, timeout, scroll: ScrollHandle::new(), _events: events }
+    }
+
+    pub fn proxy_password(&self, cx: &App) -> String {
+        self.password.read(cx).value().to_string()
     }
 }
 
@@ -107,6 +136,97 @@ fn hex_text(color: Hsla) -> String {
 impl Roundtrip {
     fn font_prefs(&mut self, ix: usize) -> &mut FontPrefs {
         if ix == 0 { &mut self.settings.ui } else { &mut self.settings.code }
+    }
+
+    /// 把网络设置的几个输入框存下来。
+    fn read_network(&mut self, cx: &mut Context<Self>) {
+        let text = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
+        let prefs = &self.prefs;
+        let (address, user, skip, timeout) = (text(&prefs.address), text(&prefs.user), text(&prefs.skip), text(&prefs.timeout).parse());
+        let net = &mut self.settings.network;
+        (net.address, net.user, net.skip) = (address, user, skip);
+        // 正在改、暂时是空的时候，先用原来的
+        net.timeout = timeout.unwrap_or(net.timeout);
+        self.touch(cx);
+    }
+
+    fn set_proxy(&mut self, mode: ProxyMode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == ProxyMode::Manual && self.settings.network.proxy != mode {
+            let saved = self.ws.secrets.get(PROXY_KEY).unwrap_or_default();
+            self.prefs.password.update(cx, |s, cx| s.set_value(saved, window, cx));
+        }
+        self.settings.network.proxy = mode;
+        self.touch(cx);
+    }
+
+    fn proxy_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (net, prefs, muted) = (&self.settings.network, &self.prefs, cx.theme().muted_foreground);
+        let modes = TabBar::new("proxy").segmented().small().selected_index(net.proxy as usize).children([t("跟随系统"), t("手动填写"), t("不用代理")]).on_click(cx.listener(|this, ix: &usize, window, cx| this.set_proxy([ProxyMode::System, ProxyMode::Manual, ProxyMode::Off][*ix], window, cx)));
+        let field = |name: SharedString, state: &Entity<InputState>| h_flex().gap_3().child(div().w(px(88.)).flex_shrink_0().text_color(muted).child(name.clone())).child(div().w(px(300.)).child(Input::new(state).small().aria_label(name)));
+        let wrong = (net.proxy == ProxyMode::Manual && !net.address.is_empty()).then(|| Proxy::parse(&net.address).err()).flatten();
+        v_flex().gap_3().child(h_flex().child(modes)).map(|e| match net.proxy {
+            ProxyMode::System => e.child(div().text_color(muted).child(t("发送时读取系统的代理设置，本机地址直接连接。自动配置脚本（PAC）不支持。"))),
+            ProxyMode::Off => e,
+            ProxyMode::Manual => e
+                .child(field(t("地址"), &prefs.address))
+                .children(wrong.map(|why| div().text_color(cx.theme().yellow).child(i18n::tr(&why))))
+                .child(field(t("用户名"), &prefs.user))
+                .child(field(t("密码"), &prefs.password))
+                .child(field(t("不走代理"), &prefs.skip))
+                .child(div().text_color(muted).child(t("默认是 HTTP 代理，SOCKS5 代理前面加 socks5://。密码存进系统钥匙串。"))),
+        })
+    }
+
+    fn certificate_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let project = self.settings.project().cloned().unwrap_or_default();
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_3()
+            .child(div().text_color(muted).child(i18n::tf("只对当前项目“{}”生效。系统里已经信任的证书不用再选。", &[&project.name])))
+            .when(!project.ca.is_empty(), |e| e.child(div().px_3().py_2().rounded(cx.theme().radius).bg(cx.theme().muted).font_family(cx.theme().mono_font_family.clone()).child(project.ca.clone())))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("choose-ca").outline().small().label(if project.ca.is_empty() { t("信任一个证书文件") } else { t("更换证书") }).disabled(project.insecure).on_click(cx.listener(|this, _, window, cx| this.choose_ca(window, cx))))
+                    .when(!project.ca.is_empty(), |e| {
+                        e.child(Button::new("drop-ca").outline().small().label(t("不再信任")).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(project) = this.settings.project_mut() {
+                                project.ca.clear();
+                            }
+                            this.touch(cx);
+                        })))
+                    }),
+            )
+            .child(h_flex().child(Checkbox::new("insecure").label(t("不检查证书")).checked(project.insecure).on_change(cx.listener(|this, on: &bool, _, cx| {
+                if let Some(project) = this.settings.project_mut() {
+                    project.insecure = *on;
+                }
+                this.touch(cx);
+            }))))
+            .when(project.insecure, |e| e.child(div().text_color(cx.theme().yellow).child(t("连接可能被中间人冒充，只在自己的测试环境里打开。"))))
+    }
+
+    /// 选一个 PEM 或 DER 证书文件。
+    fn choose_ca(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.settings.workspace.clone();
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.first().map(|p| p.display().to_string()) else { return };
+            let checked = net::tls(false, &path);
+            this.update_in(cx, |this, window, cx| {
+                if let Err(why) = checked {
+                    return window.push_notification(toast(notification::NotificationType::Warning, i18n::tr(&why)), cx);
+                }
+                // 选的时候换了项目就不算数
+                if let Some(project) = this.settings.project_mut().filter(|p| p.path == root) {
+                    project.ca = path;
+                }
+                this.touch(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 重新套用配色和字体，并保存。
@@ -141,7 +261,7 @@ impl Roundtrip {
         self.settings.lang = lang;
         i18n::set(lang);
         // 输入框的占位文字是创建时写进去的，要逐个换掉
-        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.new_var, t("变量名")), (&self.new_value, t("值"))];
+        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.new_var, t("变量名")), (&self.new_value, t("值")), (&self.find, t("搜索，或 $.路径"))];
         for (state, hint) in hints {
             state.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         }
@@ -157,21 +277,6 @@ impl Roundtrip {
         self.settings = Settings { light: fresh.light, dark: fresh.dark, mode: fresh.mode, custom: fresh.custom, ui: fresh.ui, code: fresh.code, ligatures: fresh.ligatures, ..old };
         self.prefs = Prefs::new(&self.settings, &self.fonts, window, cx);
         self.restyle(cx);
-    }
-
-    fn choose_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            this.update_in(cx, |this, window, cx| {
-                this.flush(cx);
-                this.settings.workspace = path;
-                this.reopen(window, cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// 重新读取文件夹，留在设置页。
@@ -192,6 +297,7 @@ impl Roundtrip {
         let custom = s.light == theme::CUSTOM || s.dark == theme::CUSTOM;
         let (light, dark) = (self.swatches(false, cx).into_any_element(), self.swatches(true, cx).into_any_element());
         let (ui, code) = (self.font_editor(0, cx).into_any_element(), self.font_editor(1, cx).into_any_element());
+        let (proxy, certificates) = (self.proxy_editor(cx).into_any_element(), self.certificate_editor(cx).into_any_element());
         let sections = v_flex()
             .px_6()
             .pb_8()
@@ -222,6 +328,16 @@ impl Roundtrip {
             })
             .child(section(t("界面字体"), ui, cx))
             .child(section(t("代码字体"), code, cx))
+            .child(section(t("代理"), proxy, cx))
+            .child(section(
+                t("超时时间"),
+                v_flex()
+                    .gap_2()
+                    .child(h_flex().gap_2().child(div().w(px(90.)).child(Input::new(&self.prefs.timeout).small().aria_label(t("超时时间")))).child(t("秒")))
+                    .child(div().text_color(muted).child(t("对方这么久没有任何回应就停止等待，0 表示一直等。单个请求可以在“选项”里另外设置。"))),
+                cx,
+            ))
+            .child(section(t("证书"), certificates, cx))
             .child(section(
                 t("集合文件夹"),
                 v_flex()
@@ -231,7 +347,7 @@ impl Roundtrip {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Button::new("choose-folder").outline().small().label(t("换一个文件夹")).on_click(cx.listener(|this, _, window, cx| this.choose_workspace(window, cx))))
+                            .child(Button::new("choose-folder").outline().small().label(t("添加文件夹为项目")).on_click(cx.listener(|this, _, window, cx| this.add_folder(window, cx))))
                             .child(Button::new("reveal-folder").outline().small().label(t("打开文件夹")).on_click(cx.listener(|this, _, _, cx| cx.reveal_path(&this.ws.root.join("collections")))))
                             .child(Button::new("reload").outline().small().label(t("重新读取")).tooltip(t("在外面改过文件，比如 git pull 之后使用")).on_click(cx.listener(|this, _, window, cx| this.reopen(window, cx)))),
                     ),
@@ -240,7 +356,7 @@ impl Roundtrip {
         v_flex()
             .size_full()
             .child(page_head(t("设置"), t("改动立即生效"), cx).child(Button::new("reset").outline().label(t("恢复默认外观")).on_click(cx.listener(|this, _, window, cx| this.reset_prefs(window, cx)))))
-            .child(div().id("settings").flex_1().min_h_0().overflow_y_scroll().child(sections))
+            .child(div().id("settings").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.prefs.scroll).child(sections))
     }
 
     fn swatches(&self, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {

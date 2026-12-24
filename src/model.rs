@@ -3,7 +3,7 @@
 use crate::http::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,7 +209,21 @@ pub struct Assert {
     pub expect: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// 收到响应后，把取到的值存进当前环境的变量；取值的写法和断言一样。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Extract {
+    pub name: String,
+    pub source: String,
+}
+
+/// `value` 为空表示取不到，变量保持原样。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Extracted {
+    pub rule: Extract,
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Checked {
     pub ok: bool,
     /// `None` 表示取不到这个值。
@@ -234,9 +248,30 @@ pub struct Endpoint {
     pub file: String,
     pub variables: String,
     pub asserts: Vec<Assert>,
+    pub extracts: Vec<Extract>,
+    /// 不跟随重定向。
+    pub stay: bool,
+    /// 这个请求自己的超时，单位是秒，0 表示一直等；空表示用设置里的。
+    pub timeout: Option<u64>,
+}
+
+/// 这些方法一般不带请求体。
+pub fn bodyless(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS")
 }
 
 impl Endpoint {
+    /// 要不要发送请求体：GET 这类方法只有填了内容才发。
+    pub fn takes_body(&self) -> bool {
+        !bodyless(&self.method)
+            || match self.kind {
+                BodyKind::None => false,
+                BodyKind::File => !self.file.is_empty(),
+                BodyKind::Multipart | BodyKind::Form => self.form.iter().any(|f| !f.name.is_empty() || !f.value.is_empty()),
+                BodyKind::Json | BodyKind::Xml | BodyKind::Text => !self.body.is_empty(),
+            }
+    }
+
     /// 正在用的 Content-Type，不含参数。
     pub fn content_type(&self) -> Option<String> {
         self.headers.iter().find(|h| h.on && is_type(&h.name)).map(|h| essence(&h.value))
@@ -305,7 +340,12 @@ pub fn missing<'a>(text: &'a str, vars: &Vars) -> Option<&'a str> {
     None
 }
 
-fn is_name(name: &str) -> bool {
+/// 有没有引用这个变量。
+pub fn mentions(text: &str, name: &str) -> bool {
+    text.split("{{").skip(1).any(|rest| rest.split("}}").next().is_some_and(|n| n.trim() == name))
+}
+
+pub fn is_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c))
 }
 
@@ -519,32 +559,46 @@ pub fn pretty_json(text: &str) -> Result<String, usize> {
 
 // ---- 断言 ----
 
-pub fn check(assert: &Assert, response: &Response, body: Option<&Value>, vars: &Vars) -> Checked {
-    let source = assert.source.trim();
-    let got = if source == "status" {
-        Some(response.status.to_string())
+/// 按“取值”的写法从响应里取一个值。
+fn pick<'a>(source: &str, response: &'a Response, body: Option<&'a Value>) -> Option<Cow<'a, str>> {
+    let source = source.trim();
+    if source == "status" {
+        Some(response.status.to_string().into())
     } else if source == "time" {
-        Some(format!("{:.0}", response.total().as_secs_f64() * 1000.))
+        Some(format!("{:.0}", response.total().as_secs_f64() * 1000.).into())
     } else if let Some(name) = source.strip_prefix("header:") {
-        response.header(name.trim()).map(str::to_string)
+        response.header(name.trim()).map(Cow::Borrowed)
     } else if source == "body" {
-        Some(String::from_utf8_lossy(&response.body).into_owned())
+        Some(String::from_utf8_lossy(&response.body))
     } else {
-        body.and_then(|b| lookup(b, source)).map(plain)
-    };
+        body.and_then(|b| lookup(b, source)).map(|v| plain(v).into())
+    }
+}
+
+pub fn extract(rule: Extract, response: &Response, body: Option<&Value>) -> Extracted {
+    // 写着 null 的等于没有；太长的多半是写错了路径，不当变量存
+    let null = body.and_then(|b| lookup(b, rule.source.trim())).is_some_and(Value::is_null);
+    let value = pick(&rule.source, response, body).filter(|v| !null && v.len() <= 64 * 1024).map(Cow::into_owned);
+    Extracted { rule, value }
+}
+
+pub fn check(assert: &Assert, response: &Response, body: Option<&Value>, vars: &Vars) -> Checked {
+    let got = pick(&assert.source, response, body);
     let expect = substitute(&assert.expect, vars);
     let number = |ok: fn(f64, f64) -> bool| match (got.as_ref().and_then(|g| g.parse().ok()), expect.trim().parse().ok()) {
         (Some(a), Some(b)) => ok(a, b),
         _ => false,
     };
     let ok = match assert.op {
-        Op::Eq => got.as_deref() == Some(&expect),
+        Op::Eq => got.as_deref() == Some(expect.as_str()),
         Op::Ne => got.as_ref().is_some_and(|g| *g != expect),
         Op::Lt => number(|a, b| a < b),
         Op::Gt => number(|a, b| a > b),
         Op::Contains => got.as_ref().is_some_and(|g| g.contains(&expect)),
         Op::Exists => got.is_some(),
     };
+    // 结果只用来展示，不跟着存一份完整的响应体
+    let got = got.map(|g| if g.len() > 4096 { g.chars().take(1000).collect() } else { g.into_owned() });
     Checked { ok, got }
 }
 
@@ -599,6 +653,12 @@ struct File {
     body: FileBody,
     #[serde(default)]
     assert: Vec<Assert>,
+    #[serde(default)]
+    extract: Vec<Extract>,
+    #[serde(default = "yes")]
+    follow: bool,
+    #[serde(default)]
+    timeout: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -648,6 +708,12 @@ pub fn to_toml(e: &Endpoint) -> String {
         out += &format!("method = {}\n", quote(&e.method));
     }
     out += &format!("url = {}\n", quote(&e.url));
+    if e.stay {
+        out += "follow = false\n";
+    }
+    if let Some(seconds) = e.timeout {
+        out += &format!("timeout = {seconds}\n");
+    }
     for (key, rows) in [("params", &e.params), ("headers", &e.headers)] {
         if !rows.is_empty() {
             out += &format!("\n{key} = [\n");
@@ -695,6 +761,9 @@ pub fn to_toml(e: &Endpoint) -> String {
             out += &format!("expect = {}\n", quote(&a.expect));
         }
     }
+    for x in &e.extracts {
+        out += &format!("\n[[extract]]\nname = {}\nsource = {}\n", quote(&x.name), quote(&x.source));
+    }
     out
 }
 
@@ -731,6 +800,9 @@ pub fn from_toml(folder: &str, text: &str, keychain: impl FnOnce() -> Option<Str
         file: file.body.file,
         variables: file.body.variables,
         asserts: file.assert,
+        extracts: file.extract,
+        stay: !file.follow,
+        timeout: file.timeout,
     };
     if file.body.kind.is_none() {
         endpoint.infer_body();
@@ -785,7 +857,7 @@ mod tests {
 
     #[test]
     fn asserts() {
-        let r = Response { status: 200, reason: String::new(), headers: vec![("Content-Type".into(), "application/json".into())], body: vec![], timing: vec![(crate::http::Phase::Wait, Duration::from_millis(80))] };
+        let r = Response { status: 200, reason: String::new(), headers: vec![("Content-Type".into(), "application/json".into())], body: Default::default(), timing: vec![(crate::http::Phase::Wait, Duration::from_millis(80))] };
         let body = json!({"data": [{"id": "a", "n": 9}], "none": null});
         let run = |source: &str, op, expect: &str| check(&Assert { source: source.into(), op, expect: expect.into() }, &r, Some(&body), &Vars::new()).ok;
         assert!(run("status", Op::Eq, "200") && run("time", Op::Lt, "100") && run("header:content-type", Op::Contains, "json"));

@@ -59,6 +59,56 @@ impl Default for Custom {
     }
 }
 
+/// 一个项目就是一个集合文件夹，请求和环境各自独立；另外记住上次离开时的样子。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Project {
+    pub name: String,
+    pub path: PathBuf,
+    pub env: String,
+    pub open: Vec<String>,
+    pub current: String,
+    pub collapsed: Vec<String>,
+    /// 不检查服务端的证书。
+    pub insecure: bool,
+    /// 另外信任的证书文件，空表示没有。
+    pub ca: String,
+    /// 不保存也不带 Cookie。
+    pub no_cookies: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    #[default]
+    System,
+    Manual,
+    Off,
+}
+
+/// 所有项目共用的网络设置。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    pub proxy: ProxyMode,
+    pub address: String,
+    /// 密码在系统钥匙串里。
+    pub user: String,
+    /// 不走代理的地址，用逗号分开；只用于手动代理。
+    pub skip: String,
+    /// 超时秒数，0 表示一直等。
+    pub timeout: u64,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self { proxy: ProxyMode::System, address: String::new(), user: String::new(), skip: "localhost, 127.*, ::1".into(), timeout: crate::net::TIMEOUT.as_secs() }
+    }
+}
+
+/// 代理密码在钥匙串里的名字。
+pub const PROXY_KEY: &str = "proxy|password";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -70,12 +120,17 @@ pub struct Settings {
     pub ui: FontPrefs,
     pub code: FontPrefs,
     pub ligatures: bool,
+    pub network: Network,
+    pub projects: Vec<Project>,
+    /// 当前项目的文件夹。下面几项也是当前项目的，切走时才存进 `projects`。
     pub workspace: PathBuf,
     pub env: String,
     pub sidebar: bool,
     /// 打开的接口，相对集合文件夹的路径。
     pub open: Vec<String>,
     pub current: String,
+    /// 收起的分组。
+    pub collapsed: Vec<String>,
 }
 
 impl Default for Settings {
@@ -90,26 +145,117 @@ impl Default for Settings {
             ui: FontPrefs { fallbacks: list(&["PingFang SC", "Microsoft YaHei UI", "Noto Sans SC"]), ..Default::default() },
             code: FontPrefs { fallbacks: list(&["Menlo", "Consolas", "Noto Sans SC"]), ..Default::default() },
             ligatures: true,
+            network: Network::default(),
+            projects: vec![],
             workspace: dirs::home_dir().unwrap_or_default().join("Roundtrip"),
             env: String::new(),
             sidebar: true,
             open: vec![],
             current: String::new(),
+            collapsed: vec![],
         }
     }
 }
 
-fn settings_path() -> PathBuf {
+fn config_dir() -> PathBuf {
     match std::env::var_os("ROUNDTRIP_CONFIG") {
         Some(dir) => PathBuf::from(dir),
         None => dirs::config_dir().unwrap_or_default().join("Roundtrip"),
     }
-    .join("settings.json")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+/// Cookie 和历史记录里有登录凭证，不能进 Git，所以不放在项目文件夹里；用路径算出名字，免得同名的项目混在一起。
+fn private_name(root: &Path) -> String {
+    let hash = root.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |hash, b| (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    let stem = file_name(&root.file_name().unwrap_or_default().to_string_lossy());
+    format!("{stem}-{hash:016x}")
+}
+
+/// 一个项目的 Cookie 放在哪里。
+pub fn cookie_path(root: &Path) -> PathBuf {
+    config_dir().join("cookies").join(private_name(root) + ".json")
+}
+
+/// 一个项目的历史记录放在哪个文件夹。
+pub fn history_path(root: &Path) -> PathBuf {
+    config_dir().join("history").join(private_name(root))
 }
 
 impl Settings {
     pub fn load() -> Self {
-        fs::read_to_string(settings_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        let mut this: Self = fs::read_to_string(settings_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        // 以前的版本没有项目，原来的文件夹就是第一个
+        this.stash();
+        this
+    }
+
+    /// 当前项目在列表里的位置。
+    pub fn project_index(&self) -> usize {
+        self.projects.iter().position(|p| p.path == self.workspace).unwrap_or(0)
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        self.projects.get(self.project_index())
+    }
+
+    pub fn project_mut(&mut self) -> Option<&mut Project> {
+        let ix = self.project_index();
+        self.projects.get_mut(ix)
+    }
+
+    /// 找到这个文件夹对应的项目，没有就用文件夹名加一个。
+    fn enroll(&mut self, path: &Path) -> usize {
+        if let Some(ix) = self.projects.iter().position(|p| p.path == path) {
+            return ix;
+        }
+        let base = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.projects.iter().any(|p| p.name == name) {
+            name = format!("{base} {n}");
+            n += 1;
+        }
+        self.projects.push(Project { name, path: path.into(), ..Default::default() });
+        self.projects.len() - 1
+    }
+
+    /// 把当前项目的状态存进列表。
+    fn stash(&mut self) {
+        let path = self.workspace.clone();
+        let ix = self.enroll(&path);
+        let project = &mut self.projects[ix];
+        project.env = self.env.clone();
+        project.open = self.open.clone();
+        project.current = self.current.clone();
+        project.collapsed = self.collapsed.clone();
+    }
+
+    /// 换到另一个项目，不在列表里就加上。
+    pub fn switch(&mut self, path: &Path) {
+        self.stash();
+        let ix = self.enroll(path);
+        let project = self.projects[ix].clone();
+        self.workspace = project.path;
+        self.env = project.env;
+        self.open = project.open;
+        self.current = project.current;
+        self.collapsed = project.collapsed;
+    }
+
+    /// 新项目放在默认文件夹的 `projects` 里；已经有的文件夹不会拿来用。
+    pub fn new_project_path(&self, name: &str) -> PathBuf {
+        let (dir, stem) = (Self::default().workspace.join("projects"), file_name(name));
+        let mut path = dir.join(&stem);
+        let mut n = 2;
+        while path.exists() || self.projects.iter().any(|p| p.path == path) {
+            path = dir.join(format!("{stem} {n}"));
+            n += 1;
+        }
+        path
     }
 
     pub fn save(&self) -> io::Result<()> {

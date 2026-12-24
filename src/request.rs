@@ -2,10 +2,11 @@
 
 use crate::{
     app::*,
+    codegen,
     http::Phase,
     i18n::{t, tf},
     import,
-    model::{Assert, AuthKind, BodyKind, Field, Op, Pair, Protocol, essence, is_json, is_type, json_fault, mime_of},
+    model::{Assert, AuthKind, BodyKind, Extract, Field, Op, Pair, Protocol, bodyless, essence, is_json, is_type, json_fault, mime_of},
     shell::{badge, badge_color, empty, millis, panel, picker, send_keys, status_color, toast},
     theme,
 };
@@ -16,7 +17,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         highlighter::{Diagnostic, DiagnosticSeverity},
-        input::{Editor, Input, RopeExt as _},
+        input::{Editor, EditorState, Input, RopeExt as _},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::resizable_panel,
         spinner::Spinner,
@@ -26,14 +27,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 /// 每种协议用得到的标签。
 pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
     use ReqTab::*;
     match protocol {
-        Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Source],
-        Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Source],
+        Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Extracts, Options, Source],
+        Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Extracts, Options, Source],
         Protocol::Ws => &[Body, Params, Headers, Auth, Source],
     }
 }
@@ -71,6 +72,9 @@ impl Roundtrip {
             let tone = badge_color(&self.method, cx);
             let button = picker("method", None, Some(tone), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
                 this.method = METHODS[ix].into();
+                this.leave_body(cx);
+                // 标签和左侧列表显示的是接口里的方法，不等自动保存，马上更新
+                this.store(cx);
                 this.touch(cx);
             });
             let button = button.into_any_element();
@@ -83,7 +87,7 @@ impl Roundtrip {
         let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| Self::endpoint_menu(&view, id, menu));
         let (accent, primary) = (theme::accent(cx.theme()), cx.theme().primary);
         let editing = self.url.focus_handle(cx).is_focused(window);
-        let send = Button::new("send").h(px(34.)).min_w(px(92.)).label(label.clone()).tooltip(format!("{label}  {}", send_keys()));
+        let send = Button::new("send").h(px(28.)).min_w(px(80.)).label(label.clone()).tooltip(format!("{label}  {}", send_keys()));
         let send = if sending {
             send.outline().icon(Spinner::new())
         } else if live {
@@ -97,9 +101,9 @@ impl Roundtrip {
             .when(editing, |e| e.border_color(accent))
             .flex()
             .items_center()
-            .h(px(50.))
+            .h(px(40.))
             .flex_shrink_0()
-            .px(px(7.))
+            .px(px(5.))
             .gap_1()
             .child(method)
             .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
@@ -107,9 +111,9 @@ impl Roundtrip {
             .child(send.on_click(cx.listener(|this, _, window, cx| this.send(window, cx))))
     }
 
-    /// 是否正在发送、是否连着长连接。
+    /// 是否正在等响应、是否连着长连接。
     fn busy(&self, id: usize) -> (bool, bool) {
-        (matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. })), self.streams.get(&id).is_some_and(|s| s.live.is_some()))
+        (self.waiting(id), self.streams.get(&id).is_some_and(|s| s.live.is_some()))
     }
 
     /// 再点一次发送会做什么。
@@ -133,6 +137,7 @@ impl Roundtrip {
         menu.item(item("重命名或移动", |this, id, window, cx| this.edit_dialog(Some(id), window, cx)))
             .item(item("复制一份", |this, id, window, cx| this.duplicate(id, window, cx)))
             .item(item("复制 cURL", |this, id, window, cx| this.copy_curl(id, window, cx)))
+            .item(item("生成代码", |this, id, window, cx| this.code_dialog(id, window, cx)))
             .item(item("在文件夹中显示", |this, id, _, cx| {
                 this.flush(cx);
                 let path = this.ws.path_of(id).split('/').fold(this.ws.root.join("collections"), |p, part| p.join(part));
@@ -197,12 +202,54 @@ impl Roundtrip {
         }
     }
 
+    fn code_dialog(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.store(cx);
+        let Some(endpoint) = self.ws.get(id) else { return };
+        let request = match Self::build(endpoint, &self.vars()) {
+            _ if endpoint.protocol.is_live() => Err("WebSocket 请求不能生成代码".to_string()),
+            request => request,
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(message) => return window.push_notification(toast(notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
+        };
+        let editors = codegen::TARGETS.map(|(_, language, make)| cx.new(|cx| EditorState::new(window, cx).language(language).line_number(false).soft_wrap(true).default_value(make(&request))));
+        let (chosen, view) = (Rc::new(Cell::new(1)), cx.entity());
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let tabs = TabBar::new("code-language").segmented().small().selected_index(chosen.get()).children(codegen::TARGETS.map(|(name, ..)| name)).on_click({
+                let chosen = chosen.clone();
+                move |ix: &usize, window, _| {
+                    chosen.set(*ix);
+                    window.refresh();
+                }
+            });
+            let editor = editors[chosen.get()].clone();
+            let font = view.read(cx).code_font(cx);
+            let (text, copier) = (editor.clone(), view.clone());
+            dialog
+                .title(t("生成代码"))
+                .w(px(680.))
+                .on_ok(|_, _, _| false)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(h_flex().child(tabs))
+                        .child(div().h(px(340.)).border_1().border_color(cx.theme().border).rounded(cx.theme().radius).overflow_hidden().child(Editor::new(&editor).font(font).appearance(false).readonly(true).h_full().aria_label(t("生成的代码"))))
+                        .child(div().text_color(cx.theme().muted_foreground).child(t("变量已替换成当前环境的值，密钥也在里面，发给别人前先检查。"))),
+                )
+                .footer(h_flex().justify_end().child(Button::new("copy-code").primary().icon(IconName::Copy).label(t("复制")).on_click(move |_, window, cx| {
+                    let text = text.read(cx).value().to_string();
+                    copier.update(cx, |this, cx| this.copy(text, "已复制", window, cx));
+                })))
+        });
+    }
+
     /// 往返条：平时不占位置，发送后才出现。
     fn trip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme();
         let strip = |color: Hsla| div().h(px(6.)).rounded_full().bg(color);
         let row = h_flex().h(px(34.)).px_3().mb_2().flex_shrink_0().text_size(px(self.settings.ui.size - 1.)).text_color(theme.muted_foreground);
-        let content = match self.exchanges.get(&self.current?)? {
+        let content = match self.shown()? {
             Exchange::Failed(_) => return None,
             Exchange::Sending { .. } => row.child(
                 strip(theme.sidebar_accent).w_full().relative().overflow_hidden().child(
@@ -214,7 +261,8 @@ impl Roundtrip {
                     ),
                 ),
             ),
-            Exchange::Done(Outcome { response, .. }) => {
+            Exchange::Done(outcome) => {
+                let response = &outcome.response;
                 let total = response.total().as_secs_f32().max(1e-6);
                 // 极短的阶段也留出一点宽度，再整体归一
                 let weights: Vec<f32> = response.timing.iter().map(|(_, d)| (d.as_secs_f32() / total).max(0.025)).collect();
@@ -237,7 +285,9 @@ impl Roundtrip {
 
     fn request_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
-        let list = tabs(protocol);
+        // 正停在请求体上时先不收起，免得清空内容时标签突然消失
+        let body = protocol != Protocol::Http || self.req_tab == ReqTab::Body || self.takes_body(cx);
+        let list: Vec<ReqTab> = tabs(protocol).iter().copied().filter(|tab| body || *tab != ReqTab::Body).collect();
         let count = |rows: &[Row]| rows.iter().filter(|r| r.on && !r.name.read(cx).value().is_empty()).count();
         let labels = list.iter().map(|tab| {
             let (name, n) = match tab {
@@ -254,6 +304,8 @@ impl Roundtrip {
                 ReqTab::Headers => (t("请求头"), count(&self.headers)),
                 ReqTab::Auth => (t("鉴权"), 0),
                 ReqTab::Asserts => (t("断言"), self.asserts.len()),
+                ReqTab::Extracts => (t("提取"), self.extracts.len()),
+                ReqTab::Options => (t("选项"), self.stay as usize + !self.timeout.read(cx).value().is_empty() as usize),
                 ReqTab::Source => (t("源文件"), 0),
             };
             if n > 0 { format!("{name} {n}").into() } else { name }
@@ -275,6 +327,8 @@ impl Roundtrip {
             ReqTab::Params => self.table(Rows::Params, cx).into_any_element(),
             ReqTab::Headers => self.table(Rows::Headers, cx).into_any_element(),
             ReqTab::Asserts => self.assert_table(cx).into_any_element(),
+            ReqTab::Extracts => self.extract_table(cx).into_any_element(),
+            ReqTab::Options => self.options_form(cx).into_any_element(),
             ReqTab::Auth => self.auth_form(cx).into_any_element(),
             ReqTab::Variables => editor(&self.variables, t("变量")).into_any_element(),
             ReqTab::Body if protocol == Protocol::Ws => {
@@ -347,6 +401,26 @@ impl Roundtrip {
         Font { family: cx.theme().mono_font_family.clone(), ..crate::theme::font(&self.settings.code, true, self.settings.ligatures, &self.fonts) }
     }
 
+    /// 界面上的内容要不要带请求体，规则和 `Endpoint::takes_body` 一样。
+    fn takes_body(&self, cx: &App) -> bool {
+        let filled = |state: &Entity<input::InputState>| !state.read(cx).value().is_empty();
+        !bodyless(&self.method)
+            || match self.kind {
+                BodyKind::None => false,
+                BodyKind::File => !self.file.is_empty(),
+                BodyKind::Multipart | BodyKind::Form => self.form.iter().any(|r| filled(&r.name) || filled(&r.value)),
+                BodyKind::Json | BodyKind::Xml | BodyKind::Text => !self.body.read(cx).value().is_empty(),
+            }
+    }
+
+    /// 换方法或换接口后用不到请求体，就从请求体标签回到参数。
+    pub fn leave_body(&mut self, cx: &App) {
+        let http = self.endpoint().is_some_and(|e| e.protocol == Protocol::Http);
+        if http && self.req_tab == ReqTab::Body && !self.takes_body(cx) {
+            self.req_tab = ReqTab::Params;
+        }
+    }
+
     /// 自己写的 Content-Type，不含参数。
     fn content_type(&self, cx: &App) -> Option<String> {
         let row = self.headers.iter().find(|r| r.on && is_type(&r.name.read(cx).value()))?;
@@ -355,7 +429,7 @@ impl Roundtrip {
 
     /// 发送时会自动带上的 Content-Type；自己写了就没有。
     fn auto_type(&self, cx: &App) -> Option<&'static str> {
-        if self.endpoint().is_none_or(|e| e.protocol != Protocol::Http) || self.content_type(cx).is_some() {
+        if self.endpoint().is_none_or(|e| e.protocol != Protocol::Http) || self.content_type(cx).is_some() || !self.takes_body(cx) {
             return None;
         }
         if self.kind == BodyKind::File && !self.file.is_empty() { Some(mime_of(&self.file)) } else { self.kind.mime() }
@@ -632,7 +706,7 @@ impl Roundtrip {
 
     fn assert_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
-        let checks = match self.current.and_then(|id| self.exchanges.get(&id)) {
+        let checks = match self.shown() {
             Some(Exchange::Done(outcome)) => outcome.checks.as_slice(),
             _ => &[],
         };
@@ -671,6 +745,78 @@ impl Roundtrip {
                 this.touch(cx);
             }))))
             .child(div().px_3().pb_3().text_color(cx.theme().muted_foreground).child(t("取值可以写 status、time、body、header:名称，或 $.data[0].id 这样的 JSON 路径。")))
+    }
+
+    /// 从响应里取值存成变量。
+    fn extract_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (mono, muted) = (cx.theme().mono_font_family.clone(), cx.theme().muted_foreground);
+        let extracted = match self.shown() {
+            Some(Exchange::Done(outcome)) => outcome.extracted.as_slice(),
+            _ => &[],
+        };
+        v_flex()
+            .id("extracts")
+            .size_full()
+            .overflow_y_scroll()
+            .children(self.extracts.iter().map(|row| {
+                let key = row.id;
+                let current = Extract { name: row.name.read(cx).value().trim().into(), source: row.source.read(cx).value().to_string() };
+                let (mark, color) = match extracted.iter().find(|x| x.rule == current) {
+                    Some(x) if x.value.is_some() => ("✓", cx.theme().green),
+                    Some(_) => ("✕", cx.theme().red),
+                    None => ("·", muted),
+                };
+                line(cx)
+                    .id(("extract", key))
+                    .child(div().w(px(16.)).text_center().text_color(color).child(mark))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&row.source).appearance(false).small().aria_label(t("取值"))))
+                    .child(div().px_1().text_color(muted).child("→"))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&row.name).appearance(false).small().aria_label(t("变量名"))))
+                    .child(Button::new(("remove-extract", key)).ghost().xsmall().icon(IconName::Close).accessibility_label(t("删除提取规则")).on_click(cx.listener(move |this, _, _, cx| {
+                        this.extracts.retain(|r| r.id != key);
+                        this.touch(cx);
+                    })))
+            }))
+            .child(h_flex().p_2().child(Button::new("add-extract").ghost().small().icon(IconName::Plus).label(t("添加提取规则")).on_click(cx.listener(|this, _, window, cx| {
+                let row = this.extract_row(&Extract { name: "token".into(), source: "$.token".into() }, window, cx);
+                row.source.update(cx, |s, cx| s.focus(window, cx));
+                this.extracts.push(row);
+                this.touch(cx);
+            }))))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_3()
+                    .gap_1()
+                    .text_color(muted)
+                    .child(t("收到响应后，把取到的值存进当前环境的变量，别的请求写 {{变量名}} 就能用。取值的写法和断言一样。"))
+                    .child(t("名称里带 token、password、secret、key 的存进系统钥匙串，其他的写进环境文件。")),
+            )
+    }
+
+    /// 只对这个请求生效的设置。
+    fn options_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let general = self.settings.network.timeout;
+        let general = if general == 0 { t("留空就用设置里的：一直等。填 0 表示一直等。") } else { tf("留空就用设置里的 {} 秒。填 0 表示一直等。", &[&general.to_string()]).into() };
+        v_flex()
+            .p_4()
+            .gap_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().child(Checkbox::new("follow").label(t("跟随重定向")).checked(!self.stay).on_change(cx.listener(|this, on: &bool, _, cx| {
+                        this.stay = !*on;
+                        this.touch(cx);
+                    }))))
+                    .child(div().text_color(muted).child(t("最多 10 次，每一次都列在“实际请求”里。关掉就直接显示 3xx 响应。"))),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().gap_2().child(t("超时时间")).child(div().w(px(90.)).child(Input::new(&self.timeout).small().aria_label(t("超时时间")))).child(t("秒")))
+                    .child(div().text_color(muted).child(general)),
+            )
     }
 
     fn auth_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -715,6 +861,8 @@ fn line(cx: &App) -> Div {
 
 pub fn phase_name(phase: Phase) -> SharedString {
     match phase {
+        Phase::Redirect => t("重定向"),
+        Phase::Retry => t("重连"),
         Phase::Dns => "DNS".into(),
         Phase::Tcp => "TCP".into(),
         Phase::Tls => "TLS".into(),
@@ -726,6 +874,7 @@ pub fn phase_name(phase: Phase) -> SharedString {
 
 pub fn phase_color(phase: Phase, status: u16, cx: &App) -> Hsla {
     match phase {
+        Phase::Redirect | Phase::Retry => cx.theme().yellow,
         Phase::Wait => cx.theme().muted_foreground.opacity(0.35),
         Phase::Download => status_color(status, cx),
         _ => theme::accent(cx.theme()),

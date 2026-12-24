@@ -2,13 +2,20 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod body;
+mod codegen;
+mod cookies;
 #[cfg(test)]
 mod demo;
+mod history;
 mod http;
 mod i18n;
 mod import;
+mod lines;
 mod model;
+mod net;
 mod pages;
+mod projects;
 mod request;
 mod response;
 mod secrets;
@@ -25,7 +32,7 @@ use gpui_kit::{component::TitleBar, *};
 actions!([Quit]);
 
 // 组件自带的图标以外，这里用到的几个
-gpui_kit::assets::icon_assets!(ExtraIcons, [ArrowRightLeft, CheckCheck, Braces, RotateCcwClock, Import, Languages, Pencil, Download, PanelLeft, Search, Plus, Settings2, Play, Palette, Send, Plug, Unplug, WandSparkles]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [ArrowRightLeft, CheckCheck, Braces, RotateCcwClock, Import, Languages, Pencil, Download, PanelLeft, Search, Plus, Settings2, Play, Palette, Send, Cookie, Plug, Unplug, WandSparkles]);
 
 struct AppAssets;
 
@@ -67,6 +74,7 @@ fn main() {
             bind("k", app::OpenPalette),
             bind("n", app::NewRequest),
             bind("w", app::CloseTab),
+            bind("f", app::FindInResponse),
             bind(",", app::OpenSettings),
             bind("q", Quit),
         ]);
@@ -81,6 +89,8 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(780.)), cx)),
             window_min_size: Some(size(px(820.), px(520.))),
+            // 标题栏比组件默认的高，红绿灯要往下挪才和旁边的按钮对齐
+            titlebar: Some(TitlebarOptions { traffic_light_position: Some(point(px(13.), px(14.))), ..TitleBar::title_bar_options() }),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {

@@ -107,6 +107,11 @@ pub fn accent(theme: &Theme) -> Hsla {
     [theme.primary, theme.link].into_iter().find(vivid).unwrap_or(theme.blue)
 }
 
+/// 标签、导航和请求列表里选中项的底色，三处看起来一样。
+pub fn selected(theme: &Theme) -> Hsla {
+    theme.sidebar.blend(theme.list_active)
+}
+
 pub fn hex(text: &str) -> Hsla {
     Rgba::try_from(text).map(Hsla::from).unwrap_or(gpui_kit::black())
 }
@@ -187,6 +192,8 @@ pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
         config.font_family = Some(font(&settings.ui, false, true, installed).family);
         config.mono_font_family = Some(font(&settings.code, true, true, installed).family);
         (config.radius, config.radius_lg) = (Some(8), Some(12));
+        // 选中项统一用中性灰，不带色相，请求方法的彩色标记放上去才不会变脏
+        config.colors.list_active = Some(if dark { "#ffffff21" } else { "#00000017" }.into());
         Rc::new(config)
     };
     let (light, dark) = (build(&settings.light, false), build(&settings.dark, true));

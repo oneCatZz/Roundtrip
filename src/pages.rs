@@ -2,6 +2,7 @@
 
 use crate::{
     app::*,
+    cookies,
     i18n::{t, tf, tr},
     model::{Vars, is_secret},
     shell::{badge, millis, page_head, toast},
@@ -28,7 +29,7 @@ impl Roundtrip {
     pub fn tests_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (good, bad, muted, line, idle) = (theme.green, theme.red, theme.muted_foreground, theme.border, theme.sidebar_accent);
-        let all: Vec<_> = self.testable().map(|(id, e)| (id, e.name.clone(), e.badge().to_string(), e.asserts.len())).collect();
+        let all: Vec<_> = self.testable().into_iter().map(|(id, e)| (id, e.name.clone(), e.badge().to_string(), e.asserts.len() + e.extracts.len())).collect();
         let chosen: Vec<usize> = all.iter().map(|(id, ..)| *id).filter(|id| !self.runner.skip.contains(id)).collect();
         let results: Vec<_> = chosen.iter().map(|id| self.runner.results.get(id)).collect();
         let passed = results.iter().flatten().filter(|r| r.problem.is_none()).count();
@@ -43,7 +44,7 @@ impl Roundtrip {
             Button::new("run")
                 .map(|b| if running { b.outline().label(t("停止")) } else { b.primary().label(tf("运行 {} 个", &[&chosen.len().to_string()])) })
                 .disabled(chosen.is_empty())
-                .on_click(cx.listener(|this, _, _, cx| this.run_tests(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.run_tests(window, cx))),
         );
         if all.is_empty() {
             return v_flex().size_full().child(head).child(crate::shell::empty(t("还没有可以测试的接口"), t("给请求加上断言，它就会出现在这里。"), cx));
@@ -103,6 +104,53 @@ impl Roundtrip {
             .child(head)
             .child(h_flex().px_6().pb_5().gap_8().border_b_1().border_color(line).child(number(passed, t("通过"), good)).child(number(failed, t("失败"), bad)).child(bars))
             .child(v_flex().id("tests").flex_1().min_h_0().overflow_y_scroll().children(rows))
+    }
+
+    // ---- Cookie ----
+
+    pub fn cookies_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (muted, line, mono) = (cx.theme().muted_foreground, cx.theme().border, cx.theme().mono_font_family.clone());
+        let on = !self.settings.project().is_some_and(|p| p.no_cookies);
+        let mut list = cookies::lock(&self.jar).list.clone();
+        list.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
+        let head = page_head("Cookie".into(), t("响应里的 Cookie 会保存下来，下次发到同一个网站时自动带上。每个项目各存一份，放在本机的配置目录，不进项目文件夹。"), cx)
+            .child(Checkbox::new("use-cookies").label(t("自动保存和发送")).checked(on).on_change(cx.listener(|this, on: &bool, _, cx| {
+                if let Some(project) = this.settings.project_mut() {
+                    project.no_cookies = !*on;
+                }
+                this.touch(cx);
+            })))
+            .child(Button::new("clear-cookies").outline().label(t("全部清除")).disabled(list.is_empty()).on_click(cx.listener(|this, _, window, cx| this.drop_cookies(None, window, cx))));
+        if list.is_empty() {
+            return v_flex().size_full().child(head).child(crate::shell::empty(t("还没有 Cookie"), t("发送请求后，服务端设置的 Cookie 会列在这里。"), cx));
+        }
+        let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
+        let cell = |width: f32| div().w(px(width)).flex_shrink_0().truncate();
+        let titles = row().text_color(muted).child(cell(180.).child(t("网站"))).child(cell(150.).child(t("名称"))).child(div().flex_1().child(t("值"))).child(cell(130.).child(t("到期"))).child(div().w(px(20.)));
+        let rows = list.into_iter().enumerate().map(|(at, cookie)| {
+            let until = cookie.expires.and_then(|at| chrono::DateTime::from_timestamp(at, 0)).map_or(t("未设置").to_string(), |at| at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+            let site = format!("{}{}", cookie.domain, if cookie.path == "/" { "" } else { &cookie.path });
+            let value = cookie.value.clone();
+            row()
+                .child(cell(180.).child(site))
+                .child(cell(150.).font_family(mono.clone()).child(cookie.name.clone()))
+                .child(div().id(("cookie-value", at)).flex_1().min_w_0().truncate().font_family(mono.clone()).cursor_pointer().hover(|e| e.opacity(0.7)).child(cookie.value.clone()).on_click(cx.listener(move |this, _, window, cx| this.copy(value.clone(), "已复制", window, cx))))
+                .child(cell(130.).text_color(muted).child(until))
+                .child(Button::new(("drop-cookie", at)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("删除 {}", &[&cookie.name])).on_click(cx.listener(move |this, _, window, cx| this.drop_cookies(Some(&cookie), window, cx))))
+        });
+        let rows: Vec<_> = rows.collect();
+        v_flex().size_full().child(head).child(v_flex().id("cookies").flex_1().min_h_0().overflow_y_scroll().child(titles).children(rows))
+    }
+
+    /// 删掉一条，或者全部清除。
+    fn drop_cookies(&mut self, one: Option<&cookies::Cookie>, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = {
+            let mut jar = cookies::lock(&self.jar);
+            jar.list.retain(|c| one.is_some_and(|one| c != one));
+            jar.save()
+        };
+        self.report(saved, window, cx);
+        cx.notify();
     }
 
     // ---- 环境变量 ----

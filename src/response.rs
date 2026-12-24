@@ -2,10 +2,13 @@
 
 use crate::{
     app::*,
-    http::{Event, Response, Sent},
+    body::{Content, Sink},
+    history::Visit,
+    http::{Event, Phase, Response, Sent},
     i18n::{t, tf, tr},
     import::percent,
-    model::{Op, Protocol, plain},
+    lines::{self, Index, Lines},
+    model::{Op, Protocol, is_secret, plain},
     request::{phase_color, phase_name},
     shell::{Route, empty, header, millis, panel, scene, send_keys, status_color, toast, toast_with},
 };
@@ -13,7 +16,9 @@ use gpui_kit::{
     assets::IconName as Glyph,
     component::{
         button::{Button, ButtonVariants as _},
-        input::Editor,
+        diff::{Diff, DiffFile, DiffState},
+        input::{Editor, Input},
+        menu::{DropdownMenu as _, PopupMenuItem},
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableState},
         *,
@@ -22,10 +27,18 @@ use gpui_kit::{
     *,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
-/// 一次能放进编辑器的上限，再大会拖慢界面。
+/// 一次能放进编辑器的上限，再大会拖慢界面，改用只画看得见的行的 `Lines`。
 const SHOWN: usize = 2 * 1024 * 1024;
+/// 编辑器里单独一行的上限；压缩成一行的 JSON 很容易超过。
+const LONGEST: usize = 64 * 1024;
+/// 不超过这么大就直接在界面线程准备，快到感觉不出来，也不会闪一下。
+const INSTANT: usize = 128 * 1024;
+/// CSV 做成表格的上限。
+const CSV: usize = 20 * 1024 * 1024;
+/// 按 JSON 处理、整个复制到剪贴板的上限。
+pub const HANDLED: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Grid {
@@ -122,16 +135,60 @@ fn hex_dump(bytes: &[u8]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// 截到上限以内，且不切断字符。
-fn clip(text: &str) -> &str {
-    if text.len() <= SHOWN {
-        return text;
+/// 整理好、可以直接放到界面上的响应体。
+enum Ready {
+    Text(String),
+    Lines(Index),
+    Grid(Grid),
+    Image(Arc<RenderImage>),
+    /// 图片解码不了。
+    Broken,
+    /// JSON 里没有这个路径。
+    Missing,
+}
+
+/// 按查看方式整理响应体；大的要放在后台做。
+/// `path` 不为空时，只留下 JSON 里这个路径的内容。
+fn prepare(response: &Response, view: BodyView, path: &str, svg: SvgRenderer) -> Ready {
+    let body = &response.body;
+    match view {
+        BodyView::Pretty => {
+            let mut out = Sink::default();
+            let part = if path.is_empty() { None } else { Some(lines::pick(body, path)) };
+            if matches!(part, Some(None)) {
+                return Ready::Missing;
+            }
+            let part = part.flatten();
+            let done = lines::pretty(part.as_deref().unwrap_or(body), &mut out).and_then(|()| out.finish());
+            text(done.unwrap_or_else(|_| body.clone()))
+        }
+        BodyView::Raw => text(body.clone()),
+        BodyView::Hex => Ready::Text(hex_dump(body)),
+        BodyView::Table => {
+            let (names, rows) = match serde_json::from_slice::<Value>(body) {
+                Ok(value) => json_sheet(&value),
+                Err(_) => csv_sheet(&String::from_utf8_lossy(body)),
+            };
+            let width = |ix: usize, name: &str| {
+                let widest = rows.iter().take(50).filter_map(|r| r.get(ix)).map(|c| cells(c)).chain([cells(name)]).max().unwrap_or(4);
+                px((widest.min(44) as f32) * 8.2 + 28.)
+            };
+            let columns = names.iter().enumerate().map(|(ix, name)| Column::new(format!("{ix}"), name.clone()).width(width(ix, name))).collect();
+            let rows = rows.into_iter().map(|r| r.into_iter().map(|c| c.chars().take(300).collect::<String>().into()).collect()).collect();
+            Ready::Grid(Grid { columns, rows })
+        }
+        BodyView::Image => {
+            let decoded = image_format(&kind(response)).and_then(|format| Image::from_bytes(format, body.to_vec()).to_image_data(svg).ok());
+            decoded.map_or(Ready::Broken, Ready::Image)
+        }
     }
-    let mut end = SHOWN;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+}
+
+fn text(content: Content) -> Ready {
+    if content.len() <= SHOWN && content.split(|b| *b == b'\n').all(|line| line.len() <= LONGEST) {
+        return Ready::Text(String::from_utf8_lossy(&content).into_owned());
     }
-    &text[..end]
+    Ready::Lines(Index::new(content))
 }
 
 fn kind(response: &Response) -> String {
@@ -153,9 +210,10 @@ fn image_format(kind: &str) -> Option<ImageFormat> {
 /// 这个响应有哪些查看方式，第一个是默认。
 pub fn views(response: &Response) -> &'static [BodyView] {
     let kind = kind(response);
-    if response.body.len() <= SHOWN && serde_json::from_slice::<serde::de::IgnoredAny>(&response.body).is_ok() {
-        &[BodyView::Pretty, BodyView::Table, BodyView::Raw]
-    } else if kind.ends_with("csv") {
+    if response.body.len() <= HANDLED && serde_json::from_slice::<serde::de::IgnoredAny>(&response.body).is_ok() {
+        // 表格要把每一格都放进内存，太大的不提供
+        if response.body.len() <= SHOWN { &[BodyView::Pretty, BodyView::Table, BodyView::Raw] } else { &[BodyView::Pretty, BodyView::Raw] }
+    } else if kind.ends_with("csv") && response.body.len() <= CSV {
         &[BodyView::Table, BodyView::Raw, BodyView::Hex]
     } else if kind == "image/svg+xml" {
         &[BodyView::Image, BodyView::Raw, BodyView::Hex]
@@ -197,9 +255,44 @@ fn file_name(response: &Response) -> Option<String> {
     (!name.is_empty()).then(|| crate::store::file_name(&short))
 }
 
+/// 两次响应的对比。
+pub struct Versus {
+    other: usize,
+    title: String,
+    state: Option<Entity<DiffState>>,
+    /// 对比不了，或者没有差别。
+    note: Option<&'static str>,
+    _task: Option<Task<()>>,
+}
+
+/// 用来对比的文字；JSON 先排好版，免得只是换行不同。
+fn comparable(body: &Content) -> Result<String, &'static str> {
+    if body.len() > SHOWN {
+        return Err("超过 2 MB 的响应不能对比");
+    }
+    let mut out = vec![];
+    if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() || lines::pretty(body, &mut out).is_err() {
+        out = body.to_vec();
+    }
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    String::from_utf8(out).map_err(|_| "响应不是文字，不能对比")
+}
+
+fn difference(old: &Content, new: &Content) -> Result<Vec<DiffFile>, &'static str> {
+    let (old, new) = (comparable(old)?, comparable(new)?);
+    if old == new {
+        return Err("两次的响应体一样");
+    }
+    let diff = similar::TextDiff::configure().timeout(std::time::Duration::from_secs(3)).diff_lines(&old, &new);
+    let patch = diff.unified_diff().context_radius(3).header("a/response.json", "b/response.json").to_string();
+    DiffFile::parse(&patch).map_err(|_| "响应不是文字，不能对比")
+}
+
 impl Roundtrip {
     fn done(&self) -> Option<&Outcome> {
-        match self.exchanges.get(&self.current?)? {
+        match self.shown()? {
             Exchange::Done(outcome) => Some(outcome),
             _ => None,
         }
@@ -207,65 +300,279 @@ impl Roundtrip {
 
     /// 准备当前查看方式需要的内容；用不到的清空，不留着上一次的响应。
     pub fn show_response(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.image = None;
+        // 换了内容，上一次还没整理完的就不要了
+        self.preparing = None;
+        self.path = self.json_path(cx);
+        let Some(Exchange::Done(outcome)) = self.shown() else {
+            return self.place(Ready::Text(String::new()), window, cx);
+        };
+        if !outcome.views.contains(&self.view) {
+            let first = outcome.views[0];
+            self.view = first;
+            self.path = self.json_path(cx);
+        }
+        let Some(outcome) = self.done() else { return };
+        let (response, view, path, svg) = (outcome.response.clone(), self.view, self.path.clone(), cx.svg_renderer());
+        // 图片文件再小，解码后也可能很大
+        if response.body.len() <= INSTANT && view != BodyView::Image {
+            return self.place(prepare(&response, view, &path, svg), window, cx);
+        }
+        self.place(Ready::Text(String::new()), window, cx);
+        self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
+            let ready = cx.background_spawn(async move { prepare(&response, view, &path, svg) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.preparing = None;
+                this.place(ready, window, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn place(&mut self, ready: Ready, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(image) = self.image.take() {
+            // 解码后的图片比文件大得多，换走时把显存里的也释放掉
+            cx.drop_image(image, Some(window));
+        }
+        self.lines = None;
+        self.missed = matches!(ready, Ready::Missing);
         let (mut text, mut grid) = (String::new(), Grid::default());
-        if let Some(Exchange::Done(outcome)) = self.current.and_then(|id| self.exchanges.get(&id)) {
-            let body = &outcome.response.body;
-            if !outcome.views.contains(&self.view) {
-                self.view = outcome.views[0];
-            }
-            match self.view {
-                BodyView::Pretty => text = serde_json::from_slice::<Value>(body).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_default(),
-                BodyView::Raw => text = clip(&String::from_utf8_lossy(body)).to_string(),
-                BodyView::Hex => text = hex_dump(body),
-                BodyView::Table => {
-                    let (names, rows) = match serde_json::from_slice::<Value>(body) {
-                        Ok(value) => json_sheet(&value),
-                        Err(_) => csv_sheet(&String::from_utf8_lossy(body)),
-                    };
-                    let width = |ix: usize, name: &str| {
-                        let widest = rows.iter().take(50).filter_map(|r| r.get(ix)).map(|c| cells(c)).chain([cells(name)]).max().unwrap_or(4);
-                        px((widest.min(44) as f32) * 8.2 + 28.)
-                    };
-                    grid.columns = names.iter().enumerate().map(|(ix, name)| Column::new(format!("{ix}"), name.clone()).width(width(ix, name))).collect();
-                    grid.rows = rows.into_iter().map(|r| r.into_iter().map(|c| c.chars().take(300).collect::<String>().into()).collect()).collect();
-                }
-                BodyView::Image => self.image = image_format(&kind(&outcome.response)).map(|format| Arc::new(Image::from_bytes(format, body.clone()))),
-            }
+        match ready {
+            Ready::Text(value) => text = value,
+            Ready::Lines(index) => self.lines = Some(Lines::new(index)),
+            Ready::Grid(value) => grid = value,
+            Ready::Image(image) => self.image = Some(image),
+            Ready::Broken | Ready::Missing => {}
         }
         self.response.update(cx, |s, cx| s.set_value(text, window, cx));
         self.grid.update(cx, |table, cx| {
             *table.delegate_mut() = grid;
             table.refresh(cx);
         });
+        self.search(cx);
+    }
+
+    // ---- 搜索和筛选 ----
+
+    /// 搜索框里写的是 `$.` 开头的路径，而且正在看排好版的 JSON。
+    fn json_path(&self, cx: &App) -> String {
+        let text = self.find.read(cx).value();
+        let text = text.trim();
+        if self.view == BodyView::Pretty && text.starts_with('$') && text.len() > 1 { text.into() } else { String::new() }
+    }
+
+    pub fn find_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.json_path(cx) != self.path { self.show_response(window, cx) } else { self.search(cx) }
+        cx.notify();
+    }
+
+    /// 标出搜索框里的文字。
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.finding = None;
+        let query = self.find.read(cx).value().to_string();
+        let query = if self.path.is_empty() && query != "$" { query } else { String::new() };
+        let Some(lines) = &mut self.lines else {
+            return self.response.update(cx, |s, cx| {
+                if query.is_empty() {
+                    return s.close_search(cx);
+                }
+                s.set_search_query(query, true, cx);
+                // 退一处再进一处，停在原来那处，同时滚到看得见的地方
+                s.previous_search_match(cx);
+                s.next_search_match(cx);
+            });
+        };
+        if query.is_empty() {
+            return lines.mark(vec![]);
+        }
+        let text = lines.text().clone();
+        self.finding = Some(cx.spawn(async move |this, cx| {
+            let spots = cx.background_spawn(async move { lines::search(&text, &query) }).await;
+            this.update(cx, |this, cx| {
+                this.finding = None;
+                if let Some(lines) = &mut this.lines {
+                    lines.mark(spots);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// 跳到下一处或上一处，到头了从另一头继续。
+    pub fn find_next(&mut self, forward: bool, cx: &mut Context<Self>) {
+        match &mut self.lines {
+            Some(lines) if lines.found() > 0 => {
+                let count = lines.found();
+                lines.go((lines.now + if forward { 1 } else { count - 1 }) % count);
+            }
+            Some(_) => {}
+            None => self.response.update(cx, |s, cx| {
+                if forward { s.next_search_match(cx) } else { s.previous_search_match(cx) };
+                cx.notify();
+            }),
+        }
+        cx.notify();
+    }
+
+    /// 焦点移到搜索框。
+    pub fn focus_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Request && self.done().is_some_and(|o| !o.response.body.is_empty()) {
+            self.res_tab = ResTab::Body;
+            self.find.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn find_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = !self.find.read(cx).value().is_empty() && self.path.is_empty() && !self.missed;
+        let label = match &self.lines {
+            _ if self.finding.is_some() => "…".into(),
+            Some(lines) if lines.found() == 0 => "0/0".into(),
+            Some(lines) => format!("{}/{}{}", lines.now + 1, lines.found(), if lines.found() == lines::MOST { "+" } else { "" }),
+            None => self.response.read(cx).search_session().matcher.label(),
+        };
+        let step = |id: &'static str, icon, tip: SharedString, forward: bool, cx: &mut Context<Self>| Button::new(id).ghost().xsmall().icon(icon).tooltip(tip).on_click(cx.listener(move |this, _, _, cx| this.find_next(forward, cx)));
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .gap_1()
+            .child(div().min_w(px(80.)).max_w(px(180.)).flex_1().child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
+            .when(searching, |e| {
+                e.child(div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(label))
+                    .child(step("find-previous", IconName::ChevronUp, t("上一处"), false, cx))
+                    .child(step("find-next", IconName::ChevronDown, t("下一处"), true, cx))
+            })
+    }
+
+    // ---- 看历史记录和对比 ----
+
+    /// 和同一个接口的另一次响应对比，旧的在前。
+    fn compare(&mut self, other: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(past) = self.past_visit() else { return };
+        let (Exchange::Done(outcome), Some(visit)) = (&past.content, self.history.get(other)) else { return };
+        let title = |visit: &Visit| format!("{} · {}", visit.when(false), visit.status.unwrap_or_default());
+        let (this_body, older) = (outcome.response.body.clone(), other < past.visit.key);
+        let (from, to) = if older { (title(visit), title(&past.visit)) } else { (title(&past.visit), title(visit)) };
+        let loaded = self.history.load(visit, String::new());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let loaded = loaded.await;
+            let made = cx
+                .background_spawn(async move {
+                    let Ok(Ok((_, Ok(outcome)))) = loaded else { return Err("这条历史记录读不出来") };
+                    let other = outcome.response.body;
+                    if older { difference(&other, &this_body) } else { difference(&this_body, &other) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let made = made.map(|files| cx.new(|cx| DiffState::new(files, cx)));
+                if let Some(versus) = &mut this.versus {
+                    match made {
+                        Ok(state) => versus.state = Some(state),
+                        Err(note) => versus.note = Some(note),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.versus = Some(Versus { other, title: format!("{from}  →  {to}"), state: None, note: None, _task: Some(task) });
+        cx.notify();
+    }
+
+    /// 看历史记录时顶上的一条：说明这是哪一次，可以重发、对比和返回。
+    fn past_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let Past { visit, content, .. } = self.past_visit()?;
+        let mut others: Vec<(usize, String)> = vec![];
+        if matches!(content, Exchange::Done(_)) {
+            let same = self.history.visits.iter().filter(|v| v.id == visit.id && v.key != visit.key && v.size.is_some());
+            others.extend(same.filter_map(|v| Some((v.key, format!("{}  {}", v.when(false), v.status?)))));
+        }
+        let chosen = self.versus.as_ref().map(|v| v.other);
+        let view = cx.entity();
+        let versus = Button::new("compare").ghost().small().label(t("对比")).dropdown_caret(true).disabled(others.is_empty()).tooltip(if others.is_empty() { t("这个接口还没有别的响应可以对比") } else { t("和另一次响应对比") }).dropdown_menu(move |menu, _, _| {
+            others.iter().fold(menu.scrollable(true).max_h(px(360.)), |menu, (key, label)| {
+                let (view, key) = (view.clone(), *key);
+                menu.item(PopupMenuItem::new(label.clone()).checked(chosen == Some(key)).on_click(move |_, window, cx| view.update(cx, |this, cx| this.compare(key, window, cx))))
+            })
+        });
+        Some(
+            h_flex()
+                .pl_3()
+                .pr_2()
+                .py_1()
+                .gap_1()
+                .flex_shrink_0()
+                .bg(cx.theme().muted)
+                .child(div().flex_1().min_w_0().truncate().child(tf("历史记录 {}", &[&visit.when(false)])))
+                .child(versus)
+                .child(Button::new("resend").ghost().small().label(t("重新发送")).tooltip(t("按当时的内容再发一次，变量用现在的值")).on_click(cx.listener(|this, _, window, cx| this.resend(window, cx))))
+                .child(Button::new("leave-past").ghost().small().label(t("回到最新")).on_click(cx.listener(|this, _, window, cx| this.leave_past(window, cx)))),
+        )
+    }
+
+    fn versus_view(&self, versus: &Versus, cx: &mut Context<Self>) -> impl IntoElement {
+        let stats = versus.state.as_ref().map(|state| state.read(cx).files().iter().fold((0, 0), |(a, d), f| (a + f.additions(), d + f.deletions())));
+        let (good, bad) = (cx.theme().green, cx.theme().red);
+        let content = match (&versus.state, versus.note) {
+            (Some(state), _) => Diff::new(state).header_visible(false).size_full().into_any_element(),
+            (_, Some(note)) => empty(t(note), "", cx).into_any_element(),
+            _ => div().into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(
+                header(cx)
+                    .px_3()
+                    .child(div().flex_1().min_w_0().truncate().child(versus.title.clone()))
+                    .children(stats.map(|(added, removed)| h_flex().gap_2().child(div().text_color(good).child(format!("+{added}"))).child(div().text_color(bad).child(format!("−{removed}")))))
+                    .child(Button::new("close-diff").ghost().small().icon(IconName::Close).tooltip(t("关闭对比")).on_click(cx.listener(|this, _, _, cx| {
+                        this.versus = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().flex_1().min_h_0().font(self.code_font(cx)).text_size(px(self.settings.code.size)).child(content))
     }
 
     pub fn response_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.current.unwrap_or_default();
         let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
-        let frame = panel(cx).size_full().flex().flex_col();
+        let frame = panel(cx).size_full().flex().flex_col().children(self.past_bar(cx));
+        if let Some(versus) = self.versus.as_ref().filter(|_| self.past_visit().is_some()) {
+            return frame.child(div().flex_1().min_h_0().child(self.versus_view(versus, cx)));
+        }
         if protocol.is_live() {
             return frame.child(self.stream_view(id, protocol, cx));
         }
-        let outcome = match self.exchanges.get(&id) {
+        let outcome = match self.shown() {
             Some(Exchange::Done(outcome)) => outcome,
             Some(Exchange::Failed(message)) => {
                 let missing = message.starts_with("变量 ");
-                return frame.child(scene(Some(Route::Broken), t("请求失败"), tr(message), cx).when(missing, |e| {
-                    e.child(Button::new("fix-env").primary().mt_3().label(t("去设置环境变量")).on_click(cx.listener(|this, _, _, cx| this.go(Page::Envs, cx))))
-                }));
+                // 代理和证书的问题要到设置里改
+                let network = ["TLS 证书", "代理", "连不上代理", "对方不是 SOCKS5", "读不到证书文件"].iter().any(|word| message.contains(word));
+                return frame.child(
+                    scene(Some(Route::Broken), t("请求失败"), tr(message), cx)
+                        .when(missing, |e| e.child(Button::new("fix-env").primary().mt_3().label(t("去设置环境变量")).on_click(cx.listener(|this, _, _, cx| this.go(Page::Envs, cx)))))
+                        .when(network, |e| e.child(Button::new("fix-network").primary().mt_3().label(t("去设置代理和证书")).on_click(cx.listener(|this, _, _, cx| {
+                            this.go(Page::Settings, cx);
+                            // 这几项在设置页的最后
+                            this.prefs.scroll.scroll_to_bottom();
+                        })))),
+                );
             }
             Some(_) => return frame.child(scene(Some(Route::Moving), t("等待响应"), t("随时可以点“取消”。"), cx)),
             None => return frame.child(scene(Some(Route::Idle), t("还没有响应"), tf("点“发送”，或按 {}", &[send_keys()]), cx)),
         };
         let response = &outcome.response;
-        let events = self.streams.contains_key(&id);
+        let events = self.past_visit().is_none() && self.streams.contains_key(&id);
         let color = status_color(response.status, cx);
         let muted = cx.theme().muted_foreground;
         let passed = outcome.checks.iter().filter(|(_, c)| c.ok).count();
         let checks: SharedString = if outcome.checks.is_empty() { t("断言") } else { format!("{} {passed}/{}", t("断言"), outcome.checks.len()).into() };
+        let sent: SharedString = if outcome.hops.is_empty() { t("实际请求") } else { format!("{} ↪{}", t("实际请求"), outcome.hops.len()).into() };
         let tabs = [ResTab::Body, ResTab::Headers, ResTab::Request, ResTab::Asserts, ResTab::Time];
-        let bar = TabBar::new("response-tabs").underline().w_full().flex_shrink_0().px_3().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), t("实际请求"), checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
+        let bar = TabBar::new("response-tabs").underline().w_full().flex_shrink_0().px_3().selected_index(self.res_tab as usize).children([t("响应体"), t("响应头"), sent, checks, t("耗时")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
             this.res_tab = tabs[*ix];
             cx.notify();
         }));
@@ -273,9 +580,9 @@ impl Roundtrip {
             ResTab::Body if events => self.stream_view(id, protocol, cx).into_any_element(),
             ResTab::Body => self.body_view(outcome, cx).into_any_element(),
             ResTab::Headers => list("response-headers", response.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)), cx).into_any_element(),
-            ResTab::Request => self.sent_view(&outcome.sent, cx).into_any_element(),
+            ResTab::Request => self.sent_view(outcome, cx).into_any_element(),
             ResTab::Asserts if events => empty(t("事件流不检查断言"), t("断言要等响应收完才能检查。"), cx).into_any_element(),
-            ResTab::Asserts if outcome.checks.is_empty() => empty(t("还没有断言"), t("在左侧“断言”里添加，每次发送都会自动检查。"), cx).into_any_element(),
+            ResTab::Asserts if outcome.checks.is_empty() && outcome.extracted.is_empty() => empty(t("还没有断言"), t("在左侧“断言”里添加，每次发送都会自动检查。"), cx).into_any_element(),
             ResTab::Asserts => list(
                 "checks",
                 outcome.checks.iter().map(|(a, c)| {
@@ -283,7 +590,15 @@ impl Roundtrip {
                     let what = if a.op == Op::Exists { format!("{} {}", a.source, t(a.op.label())) } else { format!("{} {} {}", a.source, t(a.op.label()), a.expect) };
                     let got = c.got.as_ref().map_or_else(|| t("没有这个值").to_string(), |g| tf("实际 {}", &[&g.chars().take(80).collect::<String>()]));
                     row(cx).child(div().text_color(tone).child(mark)).child(div().flex_1().min_w_0().child(what)).child(div().max_w(relative(0.5)).truncate().text_color(if c.ok { muted } else { tone }).child(got))
-                }),
+                }).chain(outcome.extracted.iter().map(|x| {
+                    let (mark, tone) = if x.value.is_some() { ("✓", cx.theme().green) } else { ("✕", cx.theme().red) };
+                    let got = match &x.value {
+                        Some(_) if is_secret(&x.rule.name) => "••••••".into(),
+                        Some(value) => value.chars().take(80).collect(),
+                        None => t("没有这个值").to_string(),
+                    };
+                    row(cx).child(div().text_color(tone).child(mark)).child(div().flex_1().min_w_0().child(format!("{} → {{{{{}}}}}", x.rule.source, x.rule.name))).child(div().max_w(relative(0.5)).truncate().text_color(if x.value.is_some() { muted } else { tone }).child(got))
+                })),
                 cx,
             )
             .into_any_element(),
@@ -312,7 +627,10 @@ impl Roundtrip {
     }
 
     /// 变量替换以后真正发出去的内容，包括自动补上的请求头。
-    fn sent_view(&self, sent: &Sent, cx: &App) -> impl IntoElement {
+    fn sent_view(&self, outcome: &Outcome, cx: &App) -> impl IntoElement {
+        let (sent, hops, muted): (&Sent, _, _) = (&outcome.sent, &outcome.hops, cx.theme().muted_foreground);
+        let hops = hops.iter().map(|hop| row(cx).child(div().text_color(cx.theme().yellow).child(hop.status.to_string())).child(div().flex_1().min_w_0().child(format!("{} {}", hop.method, hop.url))).child(div().text_color(muted).child(format!("{} ms", millis(hop.time)))));
+        let hops: Vec<_> = hops.collect();
         let body: String = sent.body.chars().take(20_000).collect();
         let clipped = body.len() < sent.body.len();
         v_flex()
@@ -320,6 +638,7 @@ impl Roundtrip {
             .size_full()
             .overflow_y_scroll()
             .font_family(cx.theme().mono_font_family.clone())
+            .when(!hops.is_empty(), |e| e.child(row(cx).text_color(muted).child(tf("经过 {} 次重定向", &[&hops.len().to_string()]))).children(hops).child(row(cx).text_color(muted).child(t("最后发出的请求"))))
             .child(row(cx).child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(sent.line.clone())))
             .children(sent.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)))
             .when(!body.is_empty(), |e| e.child(div().flex_shrink_0().px_3().py_2().child(body)))
@@ -344,13 +663,19 @@ impl Roundtrip {
             this.show_response(window, cx);
             cx.notify();
         }));
-        let clipped = (self.view == BodyView::Raw && response.body.len() > SHOWN) || (self.view == BodyView::Hex && response.body.len() > 65536);
+        let clipped = self.view == BodyView::Hex && response.body.len() > 65536;
+        let note = if clipped { Some(t("内容较长，只显示开头").to_string()) } else { file_name(response) };
         let content = match self.view {
+            // 一般几十毫秒就好，内容特别大时才值得说一声
+            _ if self.preparing.is_some() && response.body.len() > 8 * 1024 * 1024 => scene(Some(Route::Moving), t("正在整理内容"), t("响应比较大，马上就好。"), cx).into_any_element(),
+            _ if self.preparing.is_some() => div().into_any_element(),
+            _ if self.missed => empty(t("没有匹配的内容"), t("路径写成 $.data[0].id 这样，用 * 表示每一项，比如 $.data[*].id。"), cx).into_any_element(),
             BodyView::Image => match &self.image {
                 Some(image) => div().size_full().p_5().flex().items_center().justify_center().child(img(image.clone()).max_w_full().max_h_full().object_fit(ObjectFit::Contain)).into_any_element(),
-                None => div().into_any_element(),
+                None => empty(t("图片显示不了"), t("内容可能不完整，或者格式和响应头写的不一样。"), cx).into_any_element(),
             },
             BodyView::Table => DataTable::new(&self.grid).bordered(false).accessibility_label(t("表格")).into_any_element(),
+            _ if let Some(lines) = &self.lines => lines.view(self.code_font(cx), t("响应体"), cx).into_any_element(),
             _ => Editor::new(&self.response).font(self.code_font(cx)).appearance(false).readonly(true).h_full().aria_label(t("响应体")).into_any_element(),
         };
         v_flex()
@@ -362,13 +687,19 @@ impl Roundtrip {
                     .gap_2()
                     .flex_shrink_0()
                     .child(bar)
-                    .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(if clipped { t("内容较长，只显示开头").to_string() } else { file_name(response).unwrap_or_default() }))
+                    .children(note.map(|note| div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(note)))
+                    .when(matches!(self.view, BodyView::Pretty | BodyView::Raw | BodyView::Hex), |e| e.child(self.find_box(cx)))
                     .child(Button::new("save-body").ghost().small().icon(Glyph::Download).tooltip(t("保存到本地")).on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))))
                     .child(Button::new("copy-body").ghost().small().icon(IconName::Copy).tooltip(t("复制响应体")).on_click(cx.listener(|this, _, window, cx| {
                         let Some(outcome) = this.done() else { return };
+                        let source = this.lines.as_ref().map_or(&outcome.response.body, Lines::text);
                         let text = match this.view {
-                            BodyView::Pretty | BodyView::Hex => this.response.read(cx).value().to_string(),
-                            _ => String::from_utf8_lossy(&outcome.response.body).into_owned(),
+                            _ if this.preparing.is_some() => return,
+                            BodyView::Pretty | BodyView::Hex if this.lines.is_none() => this.response.read(cx).value().to_string(),
+                            _ if source.len() > HANDLED => {
+                                return window.push_notification(toast(notification::NotificationType::Warning, t("内容太大，请保存到本地查看")), cx);
+                            }
+                            _ => String::from_utf8_lossy(source).into_owned(),
                         };
                         this.copy(text, "已复制响应体", window, cx);
                     }))),
@@ -393,7 +724,8 @@ impl Roundtrip {
         let path = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(path))) = path.await else { return };
-            let saved = std::fs::write(&path, &response.body);
+            let target = path.clone();
+            let saved = cx.background_spawn(async move { std::fs::write(&target, &*response.body) }).await;
             cx.update(|window, cx| match saved {
                 Ok(()) => {
                     let shown = path.display().to_string();
@@ -423,7 +755,17 @@ impl Roundtrip {
                 line(phase_name(*phase), Some(bar), format!("{} ms", millis(*d)))
             })
             .collect();
-        v_flex().p_4().gap_3().children(rows).child(line(t("合计"), None, format!("{} ms", millis(response.total()))).font_weight(FontWeight::SEMIBOLD))
+        // 新建的连接至少会有建立连接这一段
+        let reused = !response.timing.iter().any(|(phase, _)| *phase == Phase::Tcp);
+        let retried = response.timing.iter().any(|(phase, _)| *phase == Phase::Retry);
+        let note = if retried {
+            Some(t("上一个请求留下的连接已经失效，换了新连接重新发送。"))
+        } else if reused {
+            Some(t("复用了已有的连接，没有查找主机和建立连接的耗时。"))
+        } else {
+            None
+        };
+        v_flex().p_4().gap_3().children(rows).children(note.map(|note| div().text_color(cx.theme().muted_foreground).child(note))).child(line(t("合计"), None, format!("{} ms", millis(response.total()))).font_weight(FontWeight::SEMIBOLD))
     }
 
     fn stream_view(&self, id: usize, protocol: Protocol, cx: &mut Context<Self>) -> impl IntoElement {
@@ -465,12 +807,13 @@ impl Roundtrip {
         let theme = cx.theme();
         let (mono, muted) = (theme.mono_font_family.clone(), theme.muted_foreground);
         let key = message.id;
-        let (mark, color, name, text) = match &message.event {
-            Event::Open => ("·", muted, "", t("已连接").to_string()),
-            Event::Closed(why) if why.is_empty() => ("·", muted, "", t("连接已断开").to_string()),
-            Event::Closed(why) => ("·", theme.red, "", tr(why)),
-            Event::In(name, text) => ("↓", theme.green, name.as_str(), text.clone()),
-            Event::Out(text) => ("↑", theme.link, "", text.clone()),
+        // 每次重绘都会走到这里，收起的消息只借用原文，不复制
+        let (mark, color, name, text): (_, _, _, Cow<str>) = match &message.event {
+            Event::Open => ("·", muted, "", t("已连接").to_string().into()),
+            Event::Closed(why) if why.is_empty() => ("·", muted, "", t("连接已断开").to_string().into()),
+            Event::Closed(why) => ("·", theme.red, "", tr(why).into()),
+            Event::In(name, text) => ("↓", theme.green, name.as_str(), text.as_str().into()),
+            Event::Out(text) => ("↑", theme.link, "", text.as_str().into()),
         };
         let note = matches!(message.event, Event::Open | Event::Closed(_));
         let short: String = text.chars().take(400).map(|c| if c == '\n' { ' ' } else { c }).collect();
@@ -498,6 +841,7 @@ impl Roundtrip {
         if !message.open {
             return line.into_any_element();
         }
+        let text = text.into_owned();
         let value = serde_json::from_str::<Value>(&text).ok().filter(|v| v.is_object() || v.is_array());
         let body = match &value {
             Some(value) if !message.raw => serde_json::to_string_pretty(value).unwrap_or_default(),
@@ -621,6 +965,5 @@ mod tests {
         assert!(views(&response("application/octet-stream", &[0, 159, 146]))[0] == BodyView::Hex);
         assert_eq!(file_name(&response("text/csv", b"")).as_deref(), Some("b.csv"));
         assert!(hex_dump(b"AB\n").starts_with("000000  41 42 0a ") && hex_dump(b"AB\n").ends_with(" AB."));
-        assert!(clip(&"茶".repeat(SHOWN)).len() <= SHOWN);
     }
 }

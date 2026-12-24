@@ -13,16 +13,23 @@ Mac 版用固定的自签名证书签名，升级到新版本后，钥匙串里�
 ## 能做什么
 
 - HTTP、GraphQL、WebSocket，分段显示一次往返的耗时；HTTP 响应是事件流（SSE）时逐条显示
+- 多个项目，每个项目有自己的请求和环境变量，在侧边栏底部切换
 - 环境变量、鉴权（Bearer、Basic、API Key）、断言和批量测试
-- 导入 cURL、Postman 集合、OpenAPI（JSON / YAML）；导出 cURL。焦点不在输入框里时，直接按 `Ctrl+V`（Mac 是 `⌘V`）就能导入剪贴板里的 cURL
+- 从响应里提取值存成变量，比如登录后的令牌，别的请求直接引用；批量测试时先发提取变量的，再发用到它的
+- 自动跟随重定向，列出经过的每一步；Cookie 按项目保存、自动带上，可以查看和清除
+- 代理可以跟随系统或手动填写（HTTP、SOCKS5），不支持自动配置脚本（PAC）；可以信任自己的证书，或者让某个项目不检查证书；超时时间可以统一设置，也可以单个请求设置
+- 历史记录留着当时的请求和响应，可以查看、重新发送，或者对比两次响应；按项目保存在本机，关掉程序也还在。每个项目最多 500 条、内容最多 1 GB，超过就从最早的清起，也可以手动清空；删除请求会一起删掉它的记录
+- 导入 cURL、Postman 集合、OpenAPI（JSON / YAML）；导出 cURL，或者生成 JavaScript、Python、Go 代码。焦点不在输入框里时，直接按 `Ctrl+V`（Mac 是 `⌘V`）就能导入剪贴板里的 cURL
 - 请求体可选 JSON、XML、urlencoded 表单、multipart 表单（可传文件）或单个文件，Content-Type 自动带上；JSON 会标出语法错误，可以格式化，也可以写 `//` 和 `/* */` 注释，发送时会去掉
-- 响应按格式化、表格、原文、十六进制或图片查看，可以存到本地
+- 响应按格式化、表格、原文、十六进制或图片查看，可以存到本地；单个响应最大 1 GB，超过 8 MB 的先放在临时文件里，关掉就删除。超过 2 MB 或单行很长的文本换成只读列表显示，不能选中其中一段，可以整个复制或保存
+- 在响应里搜索（`Ctrl+F`，Mac 是 `⌘F`），或者输入 `$.data[*].id` 这样的路径只看其中一部分
+- 连接会复用，自动解压 gzip、deflate 和 br
 - 内置 GPUI Kit 官方仓库的全部主题（Apache-2.0），也可以自定义颜色；界面字体和代码字体分开设置，中英文界面
 - Windows 上关闭窗口会收进托盘，右键托盘图标可以退出
 
 ## 文件放在哪里
 
-集合默认在用户目录的 `Roundtrip` 文件夹，可以在设置里换：
+每个项目是一个文件夹。第一个项目默认在用户目录的 `Roundtrip` 文件夹，新建的项目放在 `Roundtrip/projects` 里，也可以把任意文件夹添加为项目：
 
     Roundtrip/
       environments.toml        环境变量
@@ -30,9 +37,11 @@ Mac 版用固定的自签名证书签名，升级到新版本后，钥匙串里�
 
 整个文件夹可以直接放进 Git。密钥存在系统钥匙串，文件里只有名字；换电脑后需要重新填一次。
 
+Cookie 和历史记录不在项目文件夹里，存在本机配置目录的 `cookies` 和 `history` 文件夹，没有加密，只有当前用户能读。历史记录里，发出的请求会把密钥、Cookie 和 Authorization 换成 `••••••`；响应按原样保存，里面如果有令牌也会留着。
+
 ## 还没有
 
-gRPC、OAuth 2.0 授权流程、Mock、接口文档。请求不支持代理、重定向、压缩和 HTTP/2。
+gRPC、OAuth 2.0 授权流程、Mock、接口文档。请求不支持 HTTP/2。
 
 ## 从源码运行
 
@@ -43,15 +52,23 @@ gRPC、OAuth 2.0 授权流程、Mock、接口文档。请求不支持代理、�
 
 macOS 需要 Xcode 命令行工具，Windows 需要 Visual Studio 生成工具里的“使用 C++ 的桌面开发”。如果编译器崩溃，先设置环境变量 `RUST_MIN_STACK=67108864`。
 
+Mac 上可以直接编译、签名并安装到 `/Applications`，然后重新打开：
+
+    scripts/install.sh
+
+签名默认使用钥匙串里的 `Copied Code Signing`，和发布版是同一张证书，本地版和下载版互相覆盖后不用重新授权钥匙串；可以用环境变量 `ROUNDTRIP_SIGN_IDENTITY` 换成别的身份。脚本只替换 Bundle ID 为 `io.github.onecatzz.roundtrip` 的应用。
+
 ## 代码
 
 | 文件 | 内容 |
 |---|---|
 | `app.rs` | 状态和操作 |
-| `shell.rs` `request.rs` `response.rs` `pages.rs` `settings.rs` | 界面 |
-| `http.rs` | HTTP、WebSocket、SSE 客户端 |
+| `shell.rs` `request.rs` `response.rs` `pages.rs` `projects.rs` `settings.rs` | 界面 |
+| `http.rs` `body.rs` | HTTP、WebSocket、SSE 客户端，响应体的存放 |
+| `net.rs` `cookies.rs` `history.rs` | 代理和证书、Cookie、历史记录 |
+| `lines.rs` | 大文本的显示和搜索，JSON 排版和筛选 |
 | `model.rs` `store.rs` `secrets.rs` | 接口模型、文件读写、钥匙串 |
-| `import.rs` | 导入和导出 |
+| `import.rs` `codegen.rs` | 导入和导出、生成代码 |
 | `theme.rs` `i18n.rs` `en.txt` | 配色字体、界面语言 |
 | `demo.rs` | 测试用的本机服务，不进正式程序 |
 

@@ -1,13 +1,16 @@
 //! 应用状态和操作；界面分在 shell、request、response、pages、settings 几个文件里。
 
 use crate::{
-    http::{self, Event, Live, Response, Sent},
+    cookies::{self, Jar},
+    history::{self, History, Visit},
+    http::{self, Event, Hop, Live, Response, Sent},
     i18n::{t, tf, tr},
     import,
-    model::{self, Assert, Auth, AuthKind, BodyKind, Checked, Endpoint, Field, Op, Pair, Protocol, Vars},
+    model::{self, Assert, Auth, AuthKind, BodyKind, Checked, Endpoint, Extract, Extracted, Field, Op, Pair, Protocol, Vars},
+    net::{self, Net, Proxy, Route},
     settings::Prefs,
     shell::{toast, toast_with},
-    store::{Env, Settings, Workspace},
+    store::{self, Env, ProxyMode, Settings, Workspace},
     theme,
 };
 use futures_util::StreamExt as _;
@@ -15,7 +18,7 @@ use gpui_kit::{
     component::{
         input::{EditorState, InputEvent, InputState},
         table::TableState,
-        tree::{TreeItem, TreeState},
+        tree::{TreeEvent, TreeItem, TreeState},
         *,
     },
     *,
@@ -23,10 +26,10 @@ use gpui_kit::{
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings, PasteCurl]);
+actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings, PasteCurl, FindInResponse]);
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -35,6 +38,7 @@ pub enum Page {
     Request,
     Tests,
     Envs,
+    Cookies,
     Settings,
 }
 
@@ -57,6 +61,12 @@ pub struct AssertRow {
     pub expect: Entity<InputState>,
 }
 
+pub struct ExtractRow {
+    pub id: usize,
+    pub name: Entity<InputState>,
+    pub source: Entity<InputState>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rows {
     Params,
@@ -72,6 +82,8 @@ pub enum ReqTab {
     Headers,
     Auth,
     Asserts,
+    Extracts,
+    Options,
     Source,
 }
 
@@ -100,11 +112,14 @@ pub struct Outcome {
     pub views: &'static [BodyView],
     pub response: Response,
     pub checks: Vec<(Assert, Checked)>,
+    pub extracted: Vec<Extracted>,
+    /// 得到这个响应之前经过的重定向。
+    pub hops: Vec<Hop>,
 }
 
 pub enum Exchange {
-    Sending { _task: Task<()> },
-    Done(Outcome),
+    Sending { since: Instant, _task: Task<()> },
+    Done(Box<Outcome>),
     Failed(String),
 }
 
@@ -125,11 +140,15 @@ pub struct Stream {
     task: Option<Task<()>>,
 }
 
-pub struct Visit {
-    pub id: usize,
-    pub name: String,
-    pub result: Result<u16, ()>,
-    pub at: String,
+/// 发出去这么久还没有响应，“发送”才变成“取消”；在这之前再点多半是连点，不能当成取消。
+const GRACE: Duration = Duration::from_millis(500);
+
+/// 正在看的一条历史记录，内容是从文件里读出来的。
+pub struct Past {
+    pub visit: Visit,
+    /// 当时的请求，用来重发。
+    pub endpoint: Endpoint,
+    pub content: Exchange,
 }
 
 pub struct RunResult {
@@ -156,7 +175,8 @@ pub struct EnvRow {
 }
 
 pub struct Roundtrip {
-    pub tls: Arc<rustls::ClientConfig>,
+    /// 当前项目的 Cookie。
+    pub jar: cookies::Shared,
     pub settings: Settings,
     pub fonts: Vec<String>,
     pub ws: Workspace,
@@ -167,7 +187,13 @@ pub struct Roundtrip {
     pub tree: Entity<TreeState>,
     pub filter: Entity<InputState>,
     pub show_history: bool,
-    pub history: Vec<Visit>,
+    pub history: History,
+    /// 响应面板正在看的历史记录，空表示看最新的。
+    pub past: Option<Past>,
+    /// 正在从文件里读的历史记录。
+    opening: Option<Task<()>>,
+    /// 和哪一条历史记录对比，以及对比的结果。
+    pub versus: Option<crate::response::Versus>,
 
     pub method: String,
     pub url: Entity<InputState>,
@@ -177,6 +203,9 @@ pub struct Roundtrip {
     pub form: Vec<Row>,
     pub file: String,
     pub asserts: Vec<AssertRow>,
+    pub extracts: Vec<ExtractRow>,
+    pub stay: bool,
+    pub timeout: Entity<InputState>,
     pub auth: AuthKind,
     pub auth_name: Entity<InputState>,
     pub auth_secret: Entity<InputState>,
@@ -194,7 +223,18 @@ pub struct Roundtrip {
     pub stream_scroll: ScrollHandle,
     pub response: Entity<EditorState>,
     pub grid: Entity<TableState<crate::response::Grid>>,
-    pub image: Option<Arc<Image>>,
+    pub image: Option<Arc<RenderImage>>,
+    /// 太长、放不进编辑器的响应体。
+    pub lines: Option<crate::lines::Lines>,
+    /// 正在后台整理响应体。
+    pub preparing: Option<Task<()>>,
+    /// 在响应体里搜索，或者按 JSON 路径筛选。
+    pub find: Entity<InputState>,
+    pub finding: Option<Task<()>>,
+    /// 正在用的 JSON 路径，空表示显示全部。
+    pub path: String,
+    /// 按路径没有找到内容。
+    pub missed: bool,
     pub res_tab: ResTab,
     pub view: BodyView,
 
@@ -221,6 +261,8 @@ impl Roundtrip {
         let url = cx.new(|cx| InputState::new(window, cx).placeholder(t("输入地址，或粘贴 cURL")));
         let auth_name = cx.new(|cx| InputState::new(window, cx));
         let auth_secret = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let timeout = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.len() <= 6 && text.chars().all(|c| c.is_ascii_digit())));
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索，或 $.路径")));
         let new_var = cx.new(|cx| InputState::new(window, cx).placeholder(t("变量名")));
         let new_value = cx.new(|cx| InputState::new(window, cx).placeholder(t("值")));
         let editor = |language: &'static str, window: &mut Window, cx: &mut App| {
@@ -252,6 +294,22 @@ impl Roundtrip {
                     this.refresh_tree(cx);
                 }
             }),
+            cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| {
+                let (id, shut) = match event {
+                    TreeEvent::Collapsed(id) => (id, true),
+                    TreeEvent::Expanded(id) => (id, false),
+                };
+                // 筛选时分组总是展开的，这时的收起不用记
+                if this.filtering(cx) {
+                    return;
+                }
+                let folder = id.trim_start_matches('/').to_string();
+                this.settings.collapsed.retain(|f| *f != folder);
+                if shut {
+                    this.settings.collapsed.push(folder);
+                }
+                this.touch(cx);
+            }),
             cx.subscribe_in(&new_var, window, |this, state, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.add_var(window, cx),
                 InputEvent::Change => {
@@ -265,6 +323,12 @@ impl Roundtrip {
                     this.add_var(window, cx);
                 }
             }),
+            cx.subscribe_in(&find, window, |this, _, event, window, cx| match event {
+                InputEvent::Change => this.find_changed(window, cx),
+                InputEvent::PressEnter { shift, .. } => this.find_next(!shift, cx),
+                _ => {}
+            }),
+            cx.subscribe(&timeout, typed),
             cx.subscribe(&auth_name, typed),
             cx.subscribe(&auth_secret, typed),
             cx.subscribe(&body, edited),
@@ -275,6 +339,7 @@ impl Roundtrip {
             }),
             cx.on_app_quit(|this, cx| {
                 this.flush(cx);
+                history::settle();
                 async {}
             }),
         ];
@@ -293,10 +358,12 @@ impl Roundtrip {
             });
         });
         let ws = Workspace::empty(&settings.workspace);
+        // 提前把系统里信任的证书读好，第一次发送不用等
+        cx.background_spawn(async { net::tls(false, "").ok() }).detach();
         // 提示要等窗口建好才能弹，所以载入集合放到下一轮
         cx.defer_in(window, |this, window, cx| this.enter_workspace(window, cx));
         Self {
-            tls: http::tls_config(),
+            jar: Default::default(),
             settings,
             fonts,
             ws,
@@ -306,7 +373,10 @@ impl Roundtrip {
             tree,
             filter,
             show_history: false,
-            history: vec![],
+            history: History::default(),
+            past: None,
+            opening: None,
+            versus: None,
             method: "GET".into(),
             url,
             params: vec![],
@@ -315,6 +385,9 @@ impl Roundtrip {
             form: vec![],
             file: String::new(),
             asserts: vec![],
+            extracts: vec![],
+            stay: false,
+            timeout,
             auth: AuthKind::None,
             auth_name,
             auth_secret,
@@ -331,6 +404,12 @@ impl Roundtrip {
             response,
             grid,
             image: None,
+            lines: None,
+            preparing: None,
+            find,
+            finding: None,
+            path: String::new(),
+            missed: false,
             res_tab: ResTab::Body,
             view: BodyView::Pretty,
             runner: Runner::default(),
@@ -355,7 +434,7 @@ impl Roundtrip {
         self.exchanges.clear();
         self.streams.clear();
         self.runner = Runner::default();
-        self.history.clear();
+        self.jar = Arc::new(Jar::open(store::cookie_path(&self.settings.workspace)).into());
         (self.open, self.current) = (vec![], None);
         self.ws = Workspace::open(&self.settings.workspace);
         let created = std::fs::create_dir_all(self.ws.root.join("collections"));
@@ -367,6 +446,8 @@ impl Roundtrip {
             window.push_notification(toast(notification::NotificationType::Warning, tf("{} 读不懂，已跳过：{}", &[path, error])), cx);
         }
         let id_of = |path: &String| self.ws.endpoints.iter().find(|e| e.path == *path).map(|e| e.id);
+        let ids: HashMap<&str, usize> = self.ws.endpoints.iter().map(|e| (e.path.as_str(), e.id)).collect();
+        self.history = History::open(store::history_path(&self.ws.root), |path| ids.get(path).copied());
         self.open = self.settings.open.iter().filter_map(id_of).collect();
         let current = id_of(&self.settings.current).filter(|id| self.open.contains(id)).or(self.open.first().copied()).or(self.ws.endpoints.first().map(|e| e.id));
         self.refresh_tree(cx);
@@ -409,7 +490,12 @@ impl Roundtrip {
         })
     }
 
+    fn filtering(&self, cx: &App) -> bool {
+        !self.filter.read(cx).value().trim().is_empty()
+    }
+
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let filtering = self.filtering(cx);
         let items = self.ws.folders().into_iter().filter_map(|folder| {
             let leaves: Vec<_> = self
                 .ws
@@ -420,7 +506,8 @@ impl Roundtrip {
                 .map(|e| TreeItem::new(e.id.to_string(), e.endpoint.name.clone()))
                 .collect();
             let label = if folder.is_empty() { t("未分类") } else { folder.clone().into() };
-            (!leaves.is_empty()).then(|| TreeItem::new(format!("/{folder}"), label).expanded(true).children(leaves))
+            let expanded = filtering || !self.settings.collapsed.contains(&folder);
+            (!leaves.is_empty()).then(|| TreeItem::new(format!("/{folder}"), label).expanded(expanded).children(leaves))
         });
         let items: Vec<_> = items.collect();
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
@@ -428,10 +515,13 @@ impl Roundtrip {
         cx.notify();
     }
 
-    /// 目录的选中行跟着当前接口走。
+    /// 目录的选中行跟着当前接口走。接口在收起的分组里就不选，免得把分组又撑开。
     pub fn mark_tree(&mut self, cx: &mut Context<Self>) {
-        let item = self.current.map(|id| TreeItem::new(id.to_string(), ""));
-        self.tree.update(cx, |tree, cx| tree.set_selected_item(item.as_ref(), cx));
+        let item = self.current.map(|id| SharedString::from(id.to_string()));
+        self.tree.update(cx, |tree, cx| {
+            let ix = item.and_then(|item| tree.index_of(&item));
+            tree.set_selected_index(ix, cx);
+        });
     }
 
     // ---- 编辑 ----
@@ -449,8 +539,15 @@ impl Roundtrip {
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.autosave = None;
         self.store(cx);
+        // 先读一次，没变就不去写钥匙串
+        let password = self.prefs.proxy_password(cx);
+        if self.settings.network.proxy == ProxyMode::Manual && self.ws.secrets.get(store::PROXY_KEY).unwrap_or_default() != password {
+            self.ws.secrets.set(store::PROXY_KEY, &password);
+        }
         let id = self.current;
         let result = id.map_or(Ok(()), |id| self.ws.save(id)).and_then(|_| self.ws.save_envs());
+        let paths = self.ws.endpoints.iter().map(|e| (e.id, e.path.as_str())).collect();
+        drop(self.history.follow(&paths));
         let path = |id: &usize| self.ws.path_of(*id).to_string();
         self.settings.open = self.open.iter().map(path).filter(|p| !p.is_empty()).collect();
         self.settings.current = id.as_ref().map(path).unwrap_or_default();
@@ -489,6 +586,11 @@ impl Roundtrip {
         AssertRow { id: self.next, source: self.input(&assert.source, "取值", window, cx), op: assert.op, expect: self.input(&assert.expect, "期望值", window, cx) }
     }
 
+    pub fn extract_row(&mut self, rule: &Extract, window: &mut Window, cx: &mut Context<Self>) -> ExtractRow {
+        self.next += 1;
+        ExtractRow { id: self.next, name: self.input(&rule.name, "变量名", window, cx), source: self.input(&rule.source, "取值", window, cx) }
+    }
+
     pub fn rows(&mut self, kind: Rows) -> &mut Vec<Row> {
         match kind {
             Rows::Params => &mut self.params,
@@ -505,10 +607,12 @@ impl Roundtrip {
         let form = self.form.iter().map(|r| Field { on: r.on, name: text(&r.name), value: text(&r.value), file: r.file, mime: r.mime.clone() }).filter(|f| !f.name.is_empty() || !f.value.is_empty()).collect();
         let (kind, file) = (self.kind, self.file.clone());
         let asserts = self.asserts.iter().map(|a| Assert { source: text(&a.source), op: a.op, expect: text(&a.expect) }).filter(|a| !a.source.is_empty()).collect();
+        let extracts = self.extracts.iter().map(|x| Extract { name: text(&x.name).trim().into(), source: text(&x.source) }).filter(|x| !x.name.is_empty() || !x.source.is_empty()).collect();
+        let (stay, timeout) = (self.stay, text(&self.timeout).parse().ok());
         let auth = if self.auth == AuthKind::None { Auth::default() } else { Auth { kind: self.auth, name: if self.auth == AuthKind::Bearer { String::new() } else { text(&self.auth_name) }, secret: text(&self.auth_secret) } };
         let (url, body, variables, method) = (text(&self.url), self.body.read(cx).value().to_string(), self.variables.read(cx).value().to_string(), self.method.clone());
         let Some(endpoint) = self.current.and_then(|id| self.ws.get_mut(id)) else { return };
-        *endpoint = Endpoint { url, params, headers, asserts, auth, kind, body, form, file, variables, method, ..std::mem::take(endpoint) };
+        *endpoint = Endpoint { url, params, headers, asserts, extracts, stay, timeout, auth, kind, body, form, file, variables, method, ..std::mem::take(endpoint) };
     }
 
     /// 把当前接口的内容放到界面上。
@@ -534,11 +638,17 @@ impl Roundtrip {
         self.params = endpoint.params.iter().map(|p| self.row(p, window, cx)).collect();
         self.headers = endpoint.headers.iter().map(|p| self.row(p, window, cx)).collect();
         self.asserts = endpoint.asserts.iter().map(|a| self.assert_row(a, window, cx)).collect();
+        self.extracts = endpoint.extracts.iter().map(|x| self.extract_row(x, window, cx)).collect();
+        self.stay = endpoint.stay;
+        self.timeout.update(cx, |s, cx| s.set_value(endpoint.timeout.map(|t| t.to_string()).unwrap_or_default(), window, cx));
+        (self.past, self.opening, self.versus) = (None, None, None);
+        self.find.update(cx, |s, cx| s.set_value("", window, cx));
         let tabs = crate::request::tabs(endpoint.protocol);
         if endpoint.protocol != self.loaded || !tabs.contains(&self.req_tab) {
             self.req_tab = tabs[0];
         }
         self.loaded = endpoint.protocol;
+        self.leave_body(cx);
         if let Some(at) = self.open.iter().position(|id| Some(*id) == self.current) {
             self.tab_scroll.scroll_to_item(at);
         }
@@ -604,6 +714,8 @@ impl Roundtrip {
             }
             self.current = Some(id);
             self.load(window, cx);
+        } else {
+            self.leave_past(window, cx);
         }
         self.touch(cx);
     }
@@ -648,6 +760,12 @@ impl Roundtrip {
             .collect();
         let saved = ids.iter().try_for_each(|id| self.ws.save(*id));
         self.report(saved, window, cx);
+        // 新加的要看得见，所在的分组收起了就展开
+        for id in &ids {
+            if let Some(endpoint) = self.ws.get(*id) {
+                self.settings.collapsed.retain(|f| *f != endpoint.folder);
+            }
+        }
         self.filter.update(cx, |s, cx| s.set_value("", window, cx));
         self.show_history = false;
         if let Some(first) = ids.first() {
@@ -670,10 +788,52 @@ impl Roundtrip {
         self.exchanges.remove(&id);
         self.streams.remove(&id);
         self.runner.results.remove(&id);
-        self.history.retain(|h| h.id != id);
+        if let Some(saved) = self.history.forget(id) {
+            self.watch(saved, window, cx);
+        }
         let removed = self.ws.remove(id);
         self.report(removed, window, cx);
         self.refresh_tree(cx);
+    }
+
+    /// 一个分组里的接口。
+    pub fn group(&self, folder: &str) -> Vec<usize> {
+        self.ws.endpoints.iter().filter(|e| e.endpoint.folder == folder).map(|e| e.id).collect()
+    }
+
+    /// 给分组改名，和已有的分组同名就合并。中途出错就停下，没移走的留在原来的分组。
+    pub fn rename_group(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if old == new {
+            return;
+        }
+        self.flush(cx);
+        let mut result = Ok(());
+        for id in self.group(old) {
+            if let Some(endpoint) = self.ws.get_mut(id) {
+                endpoint.folder = new.into();
+            }
+            result = self.ws.save(id);
+            if result.is_err() {
+                if let Some(endpoint) = self.ws.get_mut(id) {
+                    endpoint.folder = old.into();
+                }
+                break;
+            }
+        }
+        for folder in self.settings.collapsed.iter_mut().filter(|f| *f == old) {
+            *folder = new.into();
+        }
+        self.report(result, window, cx);
+        self.refresh_tree(cx);
+        self.touch(cx);
+    }
+
+    pub fn delete_group(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for id in self.group(folder) {
+            self.delete(id, window, cx);
+        }
+        self.settings.collapsed.retain(|f| f != folder);
+        self.touch(cx);
     }
 
     // ---- 环境 ----
@@ -798,8 +958,9 @@ impl Roundtrip {
             Protocol::Http => {
                 let typed = request.headers.iter().position(|(k, _)| model::is_type(k));
                 let fields = endpoint.form.iter().filter(|f| f.on && !f.name.trim().is_empty());
-                let mut mime = endpoint.kind.mime().map(str::to_string);
-                request.body = match endpoint.kind {
+                let kind = if endpoint.takes_body() { endpoint.kind } else { BodyKind::None };
+                let mut mime = kind.mime().map(str::to_string);
+                request.body = match kind {
                     BodyKind::None => http::Body::default(),
                     BodyKind::Json | BodyKind::Xml | BodyKind::Text => sub(model::without_comments(&endpoint.body).as_deref().unwrap_or(&endpoint.body))?.into(),
                     BodyKind::File => {
@@ -871,30 +1032,54 @@ impl Roundtrip {
         if self.disconnect(id) {
             return cx.notify();
         }
-        // 发送中再点一次就是取消：丢掉任务，结果不再回到界面
         if matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. })) {
-            self.exchanges.remove(&id);
-            return cx.notify();
+            // 等了一会儿再点就是取消：丢掉任务，结果不再回到界面
+            if self.waiting(id) {
+                self.exchanges.remove(&id);
+                cx.notify();
+            }
+            return;
         }
+        self.launch(id, endpoint, window, cx);
+    }
+
+    /// 是否已经等了一会儿，可以取消。
+    pub fn waiting(&self, id: usize) -> bool {
+        matches!(self.exchanges.get(&id), Some(Exchange::Sending { since, .. }) if since.elapsed() >= GRACE)
+    }
+
+    /// 把历史记录里的请求按当时的内容再发一次；变量用现在的值。
+    pub fn resend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, endpoint)) = self.past_visit().map(|past| (past.visit.id, past.endpoint.clone())) else { return };
+        self.disconnect(id);
+        self.launch(id, endpoint, window, cx);
+    }
+
+    fn launch(&mut self, id: usize, endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) {
         self.streams.remove(&id);
+        (self.past, self.opening, self.versus) = (None, None, None);
         let work = self.execute(&endpoint, cx);
+        // 这些值在钥匙串里，不能跟着历史记录写进文件
+        let mut secrets: Vec<String> = self.vars().into_iter().filter(|(name, _)| model::is_secret(name)).map(|(_, value)| value).collect();
+        secrets.extend(Some(endpoint.auth.secret.clone()).filter(|s| model::is_literal_secret(s)));
+        let env = self.settings.env.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             this.update_in(cx, |this, window, cx| {
-                let status = result.as_ref().map(|(o, _)| o.response.status).map_err(|_| ());
-                this.history.insert(0, Visit { id, name: endpoint.name.clone(), result: status, at: clock("%H:%M") });
-                this.history.truncate(50);
+                let saved = this.history.add(id, this.ws.path_of(id), &endpoint, result.as_ref().map(|(outcome, _)| outcome), &secrets);
+                this.watch(saved, window, cx);
+                let (exchange, feed) = match result {
+                    Ok((outcome, feed)) => (Exchange::Done(Box::new(outcome)), feed),
+                    Err(message) => (Exchange::Failed(message), None),
+                };
+                if let Exchange::Done(outcome) = &exchange {
+                    this.keep_extracted(&env, &outcome.extracted, window, cx);
+                }
                 // 等响应时标签已经关了，就不留内容
                 if this.open.contains(&id) {
-                    let exchange = match result {
-                        Ok((outcome, feed)) => {
-                            if let Some(feed) = feed {
-                                this.attach(id, |emit| http::follow(feed, emit), window, cx);
-                            }
-                            Exchange::Done(outcome)
-                        }
-                        Err(message) => Exchange::Failed(message),
-                    };
+                    if let Some(feed) = feed {
+                        this.attach(id, |emit| http::follow(feed, emit), window, cx);
+                    }
                     this.exchanges.insert(id, exchange);
                 } else {
                     this.exchanges.remove(&id);
@@ -906,38 +1091,164 @@ impl Roundtrip {
             })
             .ok();
         });
-        self.exchanges.insert(id, Exchange::Sending { _task: task });
+        self.exchanges.insert(id, Exchange::Sending { since: Instant::now(), _task: task });
+        // 到时间重绘一次，按钮换成“取消”
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GRACE).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+        self.show_response(window, cx);
         cx.notify();
     }
 
-    /// 在后台发送并检查断言。响应是事件流时不检查，连同还没读的连接一起返回。
-    pub fn execute(&self, endpoint: &Endpoint, cx: &App) -> Task<Result<(Outcome, Option<http::Feed>), String>> {
+    /// 把取到的值存进发送时的那个环境。
+    fn keep_extracted(&mut self, env: &str, list: &[Extracted], window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.ws.envs.iter().position(|e| e.name == env).unwrap_or(0);
+        let Some(env) = self.ws.envs.get_mut(at) else { return };
+        let mut changed = false;
+        for Extracted { rule, value } in list {
+            if let Some(value) = value && env.vars.get(&rule.name) != Some(value) {
+                env.vars.insert(rule.name.clone(), value.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.load_env_rows(window, cx);
+            self.touch(cx);
+        }
+    }
+
+    // ---- 历史记录 ----
+
+    /// 等历史记录写完，出错就提示。
+    fn watch(&self, saved: futures_channel::oneshot::Receiver<std::io::Result<()>>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result @ Err(_)) = saved.await {
+                this.update_in(cx, |this, window, cx| this.report(result, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// 正在看的历史记录；没有在看时为空。
+    pub fn past_visit(&self) -> Option<&Past> {
+        self.past.as_ref().filter(|past| Some(past.visit.id) == self.current)
+    }
+
+    /// 响应面板现在该显示的内容：正在看的历史记录，或者最新的一次。
+    pub fn shown(&self) -> Option<&Exchange> {
+        match self.past_visit() {
+            Some(past) => Some(&past.content),
+            None => self.exchanges.get(&self.current?),
+        }
+    }
+
+    pub fn open_visit(&mut self, key: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(visit) = self.history.get(key).cloned() else { return };
+        let id = visit.id;
+        // 就是响应面板里最新的那次，不用当成历史来看
+        let newest = self.history.visits.iter().find(|v| v.id == id).is_some_and(|v| v.key == key);
+        let latest = newest && matches!(self.exchanges.get(&id), Some(Exchange::Done(_) | Exchange::Failed(_)));
+        self.select(id, window, cx);
+        self.opening = None;
+        if latest {
+            return;
+        }
+        if visit.size.is_none() {
+            return window.push_notification(toast(notification::NotificationType::Info, t("内容占用太多，旧的已经清掉，只留下了状态")), cx);
+        }
+        let loaded = self.history.load(&visit, self.ws.get(id).map(|e| e.auth.secret.clone()).unwrap_or_default());
+        self.opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let Ok(loaded) = loaded.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                this.opening = None;
+                match loaded {
+                    Ok((endpoint, result)) => {
+                        let content = result.map_or_else(Exchange::Failed, |outcome| Exchange::Done(Box::new(outcome)));
+                        this.past = Some(Past { visit, endpoint, content });
+                        this.show_response(window, cx);
+                        cx.notify();
+                    }
+                    Err(error) => window.push_notification(toast(notification::NotificationType::Error, tf("读不出这条历史记录：{}", &[&error.to_string()])), cx),
+                }
+            })
+            .ok();
+        }));
+    }
+
+    pub fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_past(window, cx);
+        let saved = self.history.clear();
+        self.watch(saved, window, cx);
+        cx.notify();
+    }
+
+    /// 从历史记录回到最新的响应。
+    pub fn leave_past(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        if self.past.take().is_some() {
+            self.versus = None;
+            self.show_response(window, cx);
+        }
+    }
+
+    /// 当前的网络设置。读证书可能要一点时间，所以返回一个函数，放到后台再执行。
+    fn network(&self, endpoint: &Endpoint, cx: &App) -> impl FnOnce() -> Result<Net, String> + Send + use<> {
+        let (network, project) = (self.settings.network.clone(), self.settings.project().cloned().unwrap_or_default());
+        let (follow, timeout) = (!endpoint.stay, endpoint.timeout.unwrap_or(network.timeout));
+        let (password, jar) = (self.prefs.proxy_password(cx), (!project.no_cookies).then(|| self.jar.clone()));
+        move || {
+            let route = match network.proxy {
+                ProxyMode::Off => Route::Direct,
+                ProxyMode::System => Route::System,
+                ProxyMode::Manual => {
+                    let mut proxy = Proxy::parse(&network.address)?;
+                    if !network.user.is_empty() {
+                        (proxy.user, proxy.password) = (network.user, password);
+                    }
+                    Route::Fixed(proxy, network.skip)
+                }
+            };
+            Ok(Net { tls: net::tls(project.insecure, &project.ca)?, timeout: (timeout > 0).then(|| Duration::from_secs(timeout)), follow, route, jar })
+        }
+    }
+
+    /// 在后台发送、检查断言并取值。响应是事件流时不检查，连同还没读的连接一起返回。丢掉返回值就停止接收。
+    pub fn execute(&self, endpoint: &Endpoint, cx: &App) -> impl Future<Output = Result<(Outcome, Option<http::Feed>), String>> + use<> {
         let vars = self.vars();
-        let request = Self::build(endpoint, &vars);
-        let (tls, mut asserts) = (self.tls.clone(), endpoint.asserts.clone());
-        cx.background_spawn(async move {
-            let request = request?;
-            let sent = http::sent(&request)?;
-            let (response, feed) = http::open(&request, tls)?;
+        let (request, network) = (Self::build(endpoint, &vars), self.network(endpoint, cx));
+        let (mut asserts, mut extracts) = (endpoint.asserts.clone(), endpoint.extracts.clone());
+        extracts.retain(|x| model::is_name(&x.name) && !x.source.trim().is_empty());
+        let guard = Cancel::default();
+        let stop = guard.0.clone();
+        let work = cx.background_spawn(async move {
+            let http::Reply { response, feed, sent, hops } = http::exchange(&request?, &network()?, &stop)?;
             if feed.is_some() {
                 asserts.clear();
+                extracts.clear();
             }
-            // 有断言用到 JSON 路径才解析整个响应体
-            let json = asserts.iter().any(|a| a.source.trim().starts_with('$')).then(|| serde_json::from_slice(&response.body).ok()).flatten();
+            // 用到 JSON 路径才解析整个响应体
+            let mut sources = asserts.iter().map(|a| &a.source).chain(extracts.iter().map(|x| &x.source));
+            let parsed = response.body.len() <= crate::response::HANDLED && sources.any(|s| s.trim().starts_with('$'));
+            let json = parsed.then(|| serde_json::from_slice(&response.body).ok()).flatten();
             let checks = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
-            Ok((Outcome { sent, views: crate::response::views(&response), response, checks }, feed))
-        })
+            let extracted = extracts.into_iter().map(|x| model::extract(x, &response, json.as_ref())).collect();
+            Ok((Outcome { sent, views: crate::response::views(&response), response, checks, extracted, hops }, feed))
+        });
+        async move {
+            let _guard = guard;
+            work.await
+        }
     }
 
     fn toggle_stream(&mut self, id: usize, endpoint: &Endpoint, window: &mut Window, cx: &mut Context<Self>) {
         if self.disconnect(id) {
             return cx.notify();
         }
-        match Self::build(endpoint, &self.vars()) {
-            Ok(request) => {
-                let tls = self.tls.clone();
-                self.attach(id, |emit| http::live(request, tls, emit), window, cx);
-            }
+        let network = self.network(endpoint, cx);
+        match Self::build(endpoint, &self.vars()).and_then(|request| Ok((request, network()?))) {
+            Ok((request, net)) => self.attach(id, |emit| http::live(request, net, emit), window, cx),
             Err(message) => {
                 self.streams.entry(id).or_default();
                 self.push_message(id, Event::Closed(message), cx);
@@ -975,9 +1286,14 @@ impl Roundtrip {
             _ => {}
         }
         stream.messages.push(Message { id: key, event, at: clock("%H:%M:%S"), open: false, raw: false });
-        if stream.messages.len() > 500 {
-            stream.messages.remove(0);
+        // 条数和总大小都有上限，超过就从最早的丢起；最新一条总是留着
+        let mut size: usize = stream.messages.iter().map(|m| m.event.size()).sum();
+        let mut extra = 0;
+        while extra + 1 < stream.messages.len() && (stream.messages.len() - extra > 500 || size > http::MAX_EVENTS) {
+            size -= stream.messages[extra].event.size();
+            extra += 1;
         }
+        stream.messages.drain(..extra);
         if self.current == Some(id) {
             // 停在底部才跟着滚，正在往上翻或展开时不打扰
             let near = (self.stream_scroll.max_offset().y + self.stream_scroll.offset().y).abs() < px(40.);
@@ -995,11 +1311,33 @@ impl Roundtrip {
 
     // ---- 批量测试 ----
 
-    pub fn testable(&self) -> impl Iterator<Item = (usize, &Endpoint)> {
-        self.ws.endpoints.iter().filter(|e| !e.endpoint.protocol.is_live() && !e.endpoint.asserts.is_empty()).map(|e| (e.id, &e.endpoint))
+    /// 有断言或者取值的接口。要用到别的接口取出来的变量时，排到那个接口后面。
+    pub fn testable(&self) -> Vec<(usize, &Endpoint)> {
+        let list: Vec<(usize, &Endpoint)> = self.ws.endpoints.iter().map(|e| (e.id, &e.endpoint)).filter(|(_, e)| !e.protocol.is_live() && !(e.asserts.is_empty() && e.extracts.is_empty())).collect();
+        if list.iter().all(|(_, e)| e.extracts.is_empty()) {
+            return list;
+        }
+        fn place(at: usize, needs: &[Vec<usize>], seen: &mut Vec<bool>, order: &mut Vec<usize>) {
+            // 互相依赖的，按原来的顺序
+            if !std::mem::replace(&mut seen[at], true) {
+                needs[at].iter().for_each(|&n| place(n, needs, seen, order));
+                order.push(at);
+            }
+        }
+        let needs: Vec<Vec<usize>> = list
+            .iter()
+            .map(|(id, e)| {
+                let text = model::to_toml(e) + &e.auth.secret;
+                let source = |(_, (other, e)): &(usize, &(usize, &Endpoint))| other != id && e.extracts.iter().any(|x| model::mentions(&text, &x.name));
+                list.iter().enumerate().filter(source).map(|(at, _)| at).collect()
+            })
+            .collect();
+        let (mut seen, mut order) = (vec![false; list.len()], vec![]);
+        (0..list.len()).for_each(|at| place(at, &needs, &mut seen, &mut order));
+        order.into_iter().map(|at| list[at]).collect()
     }
 
-    pub fn run_tests(&mut self, cx: &mut Context<Self>) {
+    pub fn run_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 运行中再点就是停止
         if self.runner.task.take().is_some() {
             self.runner.now = None;
@@ -1007,8 +1345,9 @@ impl Roundtrip {
         }
         self.flush(cx);
         self.runner.results.clear();
-        let ids: Vec<usize> = self.testable().map(|(id, _)| id).filter(|id| !self.runner.skip.contains(id)).collect();
-        self.runner.task = Some(cx.spawn(async move |this, cx| {
+        let ids: Vec<usize> = self.testable().into_iter().map(|(id, _)| id).filter(|id| !self.runner.skip.contains(id)).collect();
+        let env = self.settings.env.clone();
+        self.runner.task = Some(cx.spawn_in(window, async move |this, cx| {
             for id in ids {
                 let Ok(Some(work)) = this.update(cx, |this, cx| {
                     this.runner.now = Some(id);
@@ -1017,12 +1356,15 @@ impl Roundtrip {
                 }) else {
                     continue;
                 };
-                let result = summarize(work.await.and_then(|(outcome, feed)| match feed {
+                let result = work.await.and_then(|(outcome, feed)| match feed {
                     Some(_) => Err("返回的是事件流，批量测试暂不支持".into()),
                     None => Ok(outcome),
-                }));
-                this.update(cx, |this, cx| {
-                    this.runner.results.insert(id, result);
+                });
+                this.update_in(cx, |this, window, cx| {
+                    if let Ok(outcome) = &result {
+                        this.keep_extracted(&env, &outcome.extracted, window, cx);
+                    }
+                    this.runner.results.insert(id, summarize(result));
                     cx.notify();
                 })
                 .ok();
@@ -1037,11 +1379,23 @@ impl Roundtrip {
     }
 }
 
+/// 丢掉它就通知后台停止接收。
+#[derive(Default)]
+struct Cancel(Arc<http::Stop>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 fn summarize(result: Result<Outcome, String>) -> RunResult {
     match result {
         Ok(outcome) => {
             let failed = outcome.checks.iter().find(|(_, c)| !c.ok).map(|(a, c)| describe(a, c));
-            RunResult { total: outcome.response.total(), problem: failed, passed: outcome.checks.iter().filter(|(_, c)| c.ok).count(), count: outcome.checks.len() }
+            let missed = outcome.extracted.iter().find(|x| x.value.is_none()).map(|x| format!("取不到 {}，变量 {} 没有更新", x.rule.source, x.rule.name));
+            let passed = outcome.checks.iter().filter(|(_, c)| c.ok).count() + outcome.extracted.iter().filter(|x| x.value.is_some()).count();
+            RunResult { total: outcome.response.total(), problem: failed.or(missed), passed, count: outcome.checks.len() + outcome.extracted.len() }
         }
         Err(message) => RunResult { total: Duration::ZERO, problem: Some(message), passed: 0, count: 0 },
     }
@@ -1071,7 +1425,7 @@ fn escape(text: &str) -> String {
 }
 
 /// urlencoded 表单里的转义，中文也要编码。
-fn encode_form(text: &str) -> String {
+pub fn encode_form(text: &str) -> String {
     text.bytes().fold(String::new(), |mut out, b| {
         if b.is_ascii_alphanumeric() || b"-_.*".contains(&b) { out.push(b as char) } else { out.push_str(&format!("%{b:02X}")) }
         out
