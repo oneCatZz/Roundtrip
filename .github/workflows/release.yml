@@ -96,14 +96,15 @@ jobs:
           mkdir -p shots && screencapture -x shots/macos.png || true
           kill $pid
 
-      - uses: actions/upload-artifact@v4
+      # 不套 zip，在运行页面点一下就是 exe / dmg 本身
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.name }}
           path: dist/*
+          archive: false
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshot-${{ matrix.name }}
@@ -118,9 +119,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          pattern: "[wm]*"
+          pattern: "Roundtrip-*"
           path: dist
           merge-multiple: true
       - name: 发布
@@ -134,4 +135,9 @@ jobs:
           安装包没有购买代码签名证书，系统第一次打开时会提示来源未知。
           EOF
           cd dist && sha256sum * > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "Roundtrip $GITHUB_REF_NAME" --notes-file ../notes.md --prerelease
+          # 在网页上建 Release 时标签和 Release 同时出现，这时只补上安装包
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "Roundtrip $GITHUB_REF_NAME" --notes-file ../notes.md --prerelease
+          fi
