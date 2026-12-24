@@ -5,8 +5,8 @@ use crate::{
     http::Phase,
     i18n::{t, tf},
     import,
-    model::{Assert, AuthKind, Op, Pair, Protocol, json_fault},
-    shell::{badge, badge_color, millis, panel, picker, send_keys, status_color, toast},
+    model::{Assert, AuthKind, BodyKind, Field, Op, Pair, Protocol, essence, is_json, is_type, json_fault, mime_of},
+    shell::{badge, badge_color, empty, millis, panel, picker, send_keys, status_color, toast},
     theme,
 };
 use gpui_kit::{
@@ -27,13 +27,6 @@ use gpui_kit::{
     *,
 };
 use std::{rc::Rc, time::Duration};
-
-/// 请求体常用的类型；第一项是不带这个请求头。
-const TYPES: [(&str, &str); 5] = [("不设置 Content-Type", ""), ("JSON", "application/json"), ("表单 urlencoded", "application/x-www-form-urlencoded"), ("纯文本", "text/plain"), ("XML", "application/xml")];
-
-fn is_type(row: &Row, cx: &App) -> bool {
-    row.name.read(cx).value().trim().eq_ignore_ascii_case("content-type")
-}
 
 /// 每种协议用得到的标签。
 pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
@@ -255,7 +248,7 @@ impl Roundtrip {
                         Protocol::Ws => t("消息"),
                         _ => t("请求体"),
                     },
-                    0,
+                    if protocol == Protocol::Http && self.kind.is_form() { count(&self.form) } else { 0 },
                 ),
                 ReqTab::Variables => (t("变量"), 0),
                 ReqTab::Headers => (t("请求头"), count(&self.headers)),
@@ -275,7 +268,7 @@ impl Roundtrip {
             },
         ))
         .when(self.req_tab == ReqTab::Body && protocol == Protocol::Http, |bar| {
-            bar.suffix(self.type_picker(cx))
+            bar.suffix(self.kind_picker(cx))
         });
         let editor = |state, label: SharedString| Editor::new(state).font(self.code_font(cx)).appearance(false).h_full().aria_label(label);
         let content = match self.req_tab {
@@ -292,6 +285,9 @@ impl Roundtrip {
                     .child(h_flex().p_2().border_t_1().border_color(cx.theme().border).child(Button::new("send-message").outline().small().label(t("发送消息")).disabled(!connected).on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)))))
                     .into_any_element()
             }
+            ReqTab::Body if protocol == Protocol::Http && self.kind.is_form() => self.table(Rows::Form, cx).into_any_element(),
+            ReqTab::Body if protocol == Protocol::Http && self.kind == BodyKind::File => self.file_body(cx).into_any_element(),
+            ReqTab::Body if protocol == Protocol::Http && self.kind == BodyKind::None => self.no_body(cx).into_any_element(),
             ReqTab::Body => {
                 // 鼠标移到请求体上才显示
                 let format = self.json_body(cx).then(|| {
@@ -351,57 +347,164 @@ impl Roundtrip {
         Font { family: cx.theme().mono_font_family.clone(), ..crate::theme::font(&self.settings.code, true, self.settings.ligatures, &self.fonts) }
     }
 
-    /// 正在用的 Content-Type，不含 charset 之类的参数。
+    /// 自己写的 Content-Type，不含参数。
     fn content_type(&self, cx: &App) -> Option<String> {
-        let row = self.headers.iter().find(|r| r.on && is_type(r, cx))?;
-        Some(row.value.read(cx).value().split(';').next().unwrap_or_default().trim().to_ascii_lowercase())
+        let row = self.headers.iter().find(|r| r.on && is_type(&r.name.read(cx).value()))?;
+        Some(essence(&row.value.read(cx).value()))
     }
 
-    /// 选择 Content-Type，改的就是请求头里的那一行。
-    fn type_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kind = self.content_type(cx).unwrap_or_default();
-        let mut items: Vec<SharedString> = TYPES.iter().map(|o| t(o.0)).collect();
-        let current = TYPES.iter().position(|o| o.1 == kind).unwrap_or_else(|| {
-            items.push(kind.into());
-            TYPES.len()
-        });
-        picker("content-type", Some((Glyph::FileText, "Content-Type".into())), None, items, current, cx, move |this, ix, window, cx| {
-            if ix != current && ix < TYPES.len() {
-                this.set_type(TYPES[ix].1, window, cx);
-            }
+    /// 发送时会自动带上的 Content-Type；自己写了就没有。
+    fn auto_type(&self, cx: &App) -> Option<&'static str> {
+        if self.endpoint().is_none_or(|e| e.protocol != Protocol::Http) || self.content_type(cx).is_some() {
+            return None;
+        }
+        if self.kind == BodyKind::File && !self.file.is_empty() { Some(mime_of(&self.file)) } else { self.kind.mime() }
+    }
+
+    fn kind_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (view, current) = (cx.entity(), self.kind);
+        Button::new("body-kind").ghost().small().icon(Glyph::FileText).label(t(current.label())).dropdown_caret(true).tooltip(t("请求体类型")).dropdown_menu(move |menu, _, _| {
+            let item = |kind: BodyKind| {
+                let view = view.clone();
+                PopupMenuItem::new(t(kind.label())).checked(kind == current).on_click(move |_, window, cx| view.update(cx, |this, cx| this.set_kind(kind, window, cx)))
+            };
+            menu.label(t("表单"))
+                .item(item(BodyKind::Multipart))
+                .item(item(BodyKind::Form))
+                .label(t("文本"))
+                .item(item(BodyKind::Json))
+                .item(item(BodyKind::Xml))
+                .item(item(BodyKind::Text))
+                .label(t("其他"))
+                .item(item(BodyKind::File))
+                .item(item(BodyKind::None))
         })
     }
 
-    fn set_type(&mut self, kind: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        // 原来的那一行只停用，不删除
-        let at = self.headers.iter().position(|r| r.on && is_type(r, cx)).or_else(|| self.headers.iter().position(|r| is_type(r, cx)));
-        for row in &mut self.headers {
-            if is_type(row, cx) {
-                row.on = false;
-            }
+    /// 换请求体类型。文本、表单和文件各存各的，换回来还在。
+    fn set_kind(&mut self, kind: BodyKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == self.kind {
+            return;
         }
-        match at {
-            _ if kind.is_empty() => {}
-            Some(at) => {
-                let row = &mut self.headers[at];
-                row.on = true;
-                row.value.update(cx, |s, cx| s.set_value(kind, window, cx));
+        self.kind = kind;
+        // Content-Type 跟着类型走：请求头里和默认值一样的去掉，自己改过的只停用
+        let known = |mime: &str| mime == "text/plain" || [BodyKind::Multipart, BodyKind::Form, BodyKind::Json, BodyKind::Xml].iter().any(|k| k.mime() == Some(mime));
+        self.headers.retain_mut(|r| {
+            if !is_type(&r.name.read(cx).value()) {
+                return true;
             }
-            None => {
-                let row = self.row(&Pair::new("Content-Type", kind), window, cx);
-                self.headers.push(row);
-            }
+            r.on = false;
+            !known(r.value.read(cx).value().trim())
+        });
+        if kind.is_form() && self.form.is_empty() {
+            let row = self.row(&Pair::new("", ""), window, cx);
+            self.form.push(row);
         }
         self.touch(cx);
+        self.check_body(cx);
     }
 
-    /// 请求体是不是 JSON：先看 Content-Type，没有设置就看开头。
+    fn no_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kinds = [BodyKind::Json, BodyKind::Multipart, BodyKind::Form, BodyKind::File];
+        empty(t("没有请求体"), t("选一种类型开始填写。上传文件用 multipart 表单。"), cx).child(
+            h_flex().mt_3().gap_2().flex_wrap().justify_center().children(kinds.map(|kind| Button::new(kind.label()).outline().small().label(t(kind.label())).on_click(cx.listener(move |this, _, window, cx| this.set_kind(kind, window, cx))))),
+        )
+    }
+
+    /// 整个请求体就是一个文件。
+    fn file_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, hint, label) = if self.file.is_empty() { (t("还没有选择文件"), t("文件内容会原样作为请求体发送。"), t("选择文件")) } else { (short(&self.file), self.file.clone().into(), t("更换文件")) };
+        empty(title, hint, cx).child(Button::new("body-file").outline().small().mt_3().icon(Glyph::File).label(label).on_click(cx.listener(|this, _, window, cx| {
+            this.ask_files(false, window, cx, |this, paths, _, _| this.file = paths.into_iter().next().unwrap_or_default());
+        })))
+    }
+
+    /// 打开系统的选文件窗口；选的时候换了接口就不算数。
+    fn ask_files(&mut self, multiple: bool, window: &mut Window, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Vec<String>, &mut Window, &mut Context<Self>) + 'static) {
+        let id = self.current;
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                if this.current == id {
+                    done(this, paths.into_iter().map(|p| p.display().to_string()).collect(), window, cx);
+                    this.touch(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 给表单选文件：`key` 是要放文件的那一行，没有就新加。一次选了多个，其余的用同样的名称各加一行。
+    fn pick_files(&mut self, key: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_files(true, window, cx, move |this, paths, window, cx| {
+            let mut paths = paths.into_iter();
+            let mut name = String::from("file");
+            if let Some(row) = key.and_then(|key| this.form.iter_mut().find(|r| r.id == key)) {
+                let written = row.name.read(cx).value().to_string();
+                if written.is_empty() {
+                    row.name.update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                } else {
+                    name = written;
+                }
+                if let Some(path) = paths.next() {
+                    row.file = true;
+                    row.value.update(cx, |s, cx| s.set_value(path, window, cx));
+                }
+            } else {
+                // 还空着的行不用留
+                this.form.retain(|r| r.file || !r.name.read(cx).value().is_empty() || !r.value.read(cx).value().is_empty());
+            }
+            for value in paths {
+                let row = this.form_row(&Field { on: true, name: name.clone(), value, file: true, mime: String::new() }, window, cx);
+                this.form.push(row);
+            }
+        });
+    }
+
+    /// multipart 里一项的菜单：文本还是文件，以及它自己的 Content-Type。
+    fn field_menu(view: Entity<Self>, row: &Row) -> impl IntoElement {
+        fn item(view: &Entity<Roundtrip>, label: SharedString, on: bool, act: impl Fn(&mut Roundtrip, &mut Window, &mut Context<Roundtrip>) + 'static) -> PopupMenuItem {
+            let view = view.clone();
+            PopupMenuItem::new(label).checked(on).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, window, cx)))
+        }
+        let (key, file, current) = (row.id, row.file, row.mime.clone());
+        Button::new(("field", key)).ghost().xsmall().icon(IconName::Ellipsis).tooltip(t("文本或文件")).dropdown_menu(move |menu, _, _| {
+            let text = item(&view, t("文本"), !file, move |this, window, cx| {
+                if let Some(row) = this.form.iter_mut().find(|r| r.id == key && r.file) {
+                    row.file = false;
+                    row.value.update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                this.touch(cx);
+            });
+            let choose = item(&view, t("文件"), file, move |this, window, cx| this.pick_files(Some(key), window, cx));
+            let mut mimes = vec!["", "application/json", "text/plain", "application/octet-stream"];
+            if !mimes.contains(&current.as_str()) {
+                mimes.push(&current);
+            }
+            mimes.iter().fold(menu.item(text).item(choose).separator().label("Content-Type"), |menu, mime| {
+                let (label, mime) = (if mime.is_empty() { t("自动") } else { mime.to_string().into() }, mime.to_string());
+                menu.item(item(&view, label, mime == current, move |this, _, cx| {
+                    if let Some(row) = this.form.iter_mut().find(|r| r.id == key) {
+                        row.mime = mime.clone();
+                    }
+                    this.touch(cx);
+                }))
+            })
+        })
+    }
+
+    /// 请求体是不是 JSON。选了“其他文本”时先看 Content-Type，没有设置就看开头。
     fn json_body(&self, cx: &App) -> bool {
         if self.endpoint().is_none_or(|e| e.protocol != Protocol::Http) {
             return false;
         }
+        if self.kind != BodyKind::Text {
+            return self.kind == BodyKind::Json;
+        }
         match self.content_type(cx) {
-            Some(kind) if !kind.is_empty() => kind.ends_with("/json") || kind.ends_with("+json"),
+            Some(mime) if !mime.is_empty() => is_json(&mime),
             _ => {
                 let mut head = self.body.read(cx).text().chars().skip_while(|c| c.is_whitespace());
                 match (head.next(), head.next()) {
@@ -470,14 +573,27 @@ impl Roundtrip {
         let (rows, id) = match kind {
             Rows::Params => (&self.params, "params"),
             Rows::Headers => (&self.headers, "headers"),
+            Rows::Form => (&self.form, "form"),
         };
         let mono = cx.theme().mono_font_family.clone();
+        let multipart = kind == Rows::Form && self.kind == BodyKind::Multipart;
+        let added = self.auto_type(cx).filter(|_| kind == Rows::Headers);
+        let view = cx.entity();
         v_flex()
             .id(id)
             .size_full()
             .overflow_y_scroll()
+            .children(added.map(|mime| line(cx).text_color(cx.theme().muted_foreground).child(div().flex_1().min_w_0().truncate().child(tf("自动带上 Content-Type: {}", &[mime])))))
             .children(rows.iter().map(|row| {
                 let key = row.id;
+                let value = if row.file {
+                    let path = row.value.read(cx).value();
+                    let label = if path.is_empty() { t("选择文件") } else { short(&path) };
+                    let tip = if path.is_empty() { label.clone() } else { path };
+                    Button::new(("file", key)).outline().small().max_w_full().icon(Glyph::File).label(label).tooltip(tip).on_click(cx.listener(move |this, _, window, cx| this.pick_files(Some(key), window, cx))).into_any_element()
+                } else {
+                    Input::new(&row.value).appearance(false).small().into_any_element()
+                };
                 line(cx)
                     .id((id, key))
                     .child(Checkbox::new(("on", key)).accessibility_label(t("启用这一行")).checked(row.on).on_change(cx.listener(move |this, on, _, cx| {
@@ -493,19 +609,25 @@ impl Roundtrip {
                             .font_family(mono.clone())
                             .when(!row.on, |e| e.opacity(0.5))
                             .child(div().w(relative(0.4)).child(Input::new(&row.name).appearance(false).small()))
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.value).appearance(false).small())),
+                            .child(div().flex_1().min_w_0().overflow_hidden().child(value)),
                     )
+                    .children(multipart.then(|| Self::field_menu(view.clone(), row)))
                     .child(Button::new(("remove", key)).ghost().xsmall().icon(IconName::Close).accessibility_label(t("删除这一行")).on_click(cx.listener(move |this, _, _, cx| {
                         this.rows(kind).retain(|r| r.id != key);
                         this.touch(cx);
                     })))
             }))
-            .child(h_flex().p_2().child(Button::new("add").ghost().small().icon(IconName::Plus).label(if kind == Rows::Params { t("添加参数") } else { t("添加请求头") }).on_click(cx.listener(move |this, _, window, cx| {
+            .child(h_flex().p_2().gap_1().child(Button::new("add").ghost().small().icon(IconName::Plus).label(match kind {
+                Rows::Params => t("添加参数"),
+                Rows::Headers => t("添加请求头"),
+                Rows::Form => t("添加字段"),
+            }).on_click(cx.listener(move |this, _, window, cx| {
                 let row = this.row(&Pair::new("", ""), window, cx);
                 row.name.update(cx, |s, cx| s.focus(window, cx));
                 this.rows(kind).push(row);
                 cx.notify();
-            }))))
+            })))
+            .children(multipart.then(|| Button::new("add-file").ghost().small().icon(Glyph::File).label(t("添加文件")).on_click(cx.listener(|this, _, window, cx| this.pick_files(None, window, cx))))))
     }
 
     fn assert_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -579,6 +701,11 @@ impl Roundtrip {
             .children(secret.map(|label| field(label, Input::new(&self.auth_secret).suffix(reveal))))
             .child(div().text_color(muted).child(if self.auth == AuthKind::None { t("这个请求不带鉴权信息。") } else { t("可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。") }))
     }
+}
+
+/// 路径的最后一段。
+fn short(path: &str) -> SharedString {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string().into()
 }
 
 /// 表格里的一行。

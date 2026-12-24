@@ -50,6 +50,114 @@ impl Pair {
     }
 }
 
+/// 请求体的类型，决定怎么编辑、怎么发送和默认的 Content-Type。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyKind {
+    Multipart,
+    Form,
+    Json,
+    Xml,
+    /// 原样发送，不自动带 Content-Type。
+    #[default]
+    Text,
+    File,
+    None,
+}
+
+impl BodyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Multipart => "表单 multipart",
+            Self::Form => "表单 urlencoded",
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::Text => "其他文本",
+            Self::File => "单个文件",
+            Self::None => "无请求体",
+        }
+    }
+
+    /// 没有自己写 Content-Type 时用的值；文件要看扩展名。
+    pub fn mime(self) -> Option<&'static str> {
+        match self {
+            Self::Multipart => Some("multipart/form-data"),
+            Self::Form => Some("application/x-www-form-urlencoded"),
+            Self::Json => Some("application/json"),
+            Self::Xml => Some("application/xml"),
+            Self::Text | Self::File | Self::None => None,
+        }
+    }
+
+    pub fn is_form(self) -> bool {
+        matches!(self, Self::Multipart | Self::Form)
+    }
+}
+
+/// 表单里的一项；是文件时 `value` 是路径。
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Field {
+    #[serde(default = "yes")]
+    pub on: bool,
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub file: bool,
+    /// 这一项自己的 Content-Type，空表示自动。
+    #[serde(default)]
+    pub mime: String,
+}
+
+impl From<Pair> for Field {
+    fn from(pair: Pair) -> Self {
+        Self { on: pair.on, name: pair.name, value: pair.value, ..Default::default() }
+    }
+}
+
+/// 按扩展名猜文件的 Content-Type。
+pub fn mime_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn is_type(header: &str) -> bool {
+    header.trim().eq_ignore_ascii_case("content-type")
+}
+
+/// Content-Type 去掉 charset 之类的参数。
+pub fn essence(value: &str) -> String {
+    value.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+pub fn is_json(mime: &str) -> bool {
+    mime.ends_with("/json") || mime.ends_with("+json")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthKind {
@@ -119,12 +227,39 @@ pub struct Endpoint {
     pub params: Vec<Pair>,
     pub headers: Vec<Pair>,
     pub auth: Auth,
+    pub kind: BodyKind,
     pub body: String,
+    pub form: Vec<Field>,
+    /// 整个请求体就是这个文件。
+    pub file: String,
     pub variables: String,
     pub asserts: Vec<Assert>,
 }
 
 impl Endpoint {
+    /// 正在用的 Content-Type，不含参数。
+    pub fn content_type(&self) -> Option<String> {
+        self.headers.iter().find(|h| h.on && is_type(&h.name)).map(|h| essence(&h.value))
+    }
+
+    /// 旧文件和导入的内容没有写明请求体类型，按 Content-Type 判断。
+    pub fn infer_body(&mut self) {
+        if self.protocol != Protocol::Http || self.kind != BodyKind::Text {
+            return;
+        }
+        let Some(mime) = self.content_type() else { return };
+        if is_json(&mime) {
+            self.kind = BodyKind::Json;
+        } else if mime.ends_with("/xml") || mime.ends_with("+xml") {
+            self.kind = BodyKind::Xml;
+        } else if Some(mime.as_str()) == BodyKind::Form.mime()
+            && let Some(form) = crate::import::form_fields(&self.body)
+        {
+            (self.kind, self.form) = (BodyKind::Form, form);
+            self.body.clear();
+        }
+    }
+
     /// 标签上显示的方法名。
     pub fn badge(&self) -> &str {
         match self.protocol {
@@ -480,6 +615,12 @@ struct FileAuth {
 
 #[derive(Default, Deserialize)]
 struct FileBody {
+    #[serde(default, rename = "type")]
+    kind: Option<BodyKind>,
+    #[serde(default)]
+    fields: Vec<Field>,
+    #[serde(default)]
+    file: String,
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -523,10 +664,29 @@ pub fn to_toml(e: &Endpoint) -> String {
         }
         out += &if is_literal_secret(&e.auth.secret) { "in_keychain = true\n".to_string() } else { format!("secret = {}\n", quote(&e.auth.secret)) };
     }
-    if !e.body.is_empty() || !e.variables.is_empty() {
-        out += &format!("\n[body]\ntext = {}\n", block(&e.body));
+    let typed = e.protocol == Protocol::Http && !matches!(e.kind, BodyKind::Text | BodyKind::None);
+    if typed || !e.body.is_empty() || !e.variables.is_empty() || !e.form.is_empty() || !e.file.is_empty() {
+        out += "\n[body]\n";
+        if e.protocol == Protocol::Http {
+            out += &format!("type = \"{}\"\n", format!("{:?}", e.kind).to_lowercase());
+        }
+        if !e.body.is_empty() {
+            out += &format!("text = {}\n", block(&e.body));
+        }
         if !e.variables.is_empty() {
             out += &format!("variables = {}\n", block(&e.variables));
+        }
+        if !e.file.is_empty() {
+            out += &format!("file = {}\n", quote(&e.file));
+        }
+        if !e.form.is_empty() {
+            out += "fields = [\n";
+            for f in &e.form {
+                let file = if f.file { ", file = true" } else { "" };
+                let mime = if f.mime.is_empty() { String::new() } else { format!(", mime = {}", quote(&f.mime)) };
+                out += &format!("  {{ on = {}, name = {}, value = {}{file}{mime} }},\n", f.on, quote(&f.name), quote(&f.value));
+            }
+            out += "]\n";
         }
     }
     for a in &e.asserts {
@@ -555,7 +715,7 @@ pub fn from_toml(folder: &str, text: &str, keychain: impl FnOnce() -> Option<Str
             Protocol::Http
         }
     };
-    Ok(Endpoint {
+    let mut endpoint = Endpoint {
         folder: folder.into(),
         name: file.name,
         order: file.order,
@@ -565,10 +725,17 @@ pub fn from_toml(folder: &str, text: &str, keychain: impl FnOnce() -> Option<Str
         params: file.params,
         headers,
         auth: Auth { kind: file.auth.kind, name: file.auth.name, secret },
+        kind: file.body.kind.unwrap_or_default(),
         body: file.body.text,
+        form: file.body.fields,
+        file: file.body.file,
         variables: file.body.variables,
         asserts: file.assert,
-    })
+    };
+    if file.body.kind.is_none() {
+        endpoint.infer_body();
+    }
+    Ok(endpoint)
 }
 
 #[cfg(test)]

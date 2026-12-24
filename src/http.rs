@@ -4,6 +4,7 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +21,102 @@ pub struct Request {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Body,
+}
+
+#[derive(Clone, Debug)]
+pub enum Body {
+    Text(String),
+    File(PathBuf),
+    Form { boundary: String, parts: Vec<Part> },
+}
+
+/// multipart 表单里的一项；`mime` 为空就不写 Content-Type。
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    pub content: Piece,
+    pub mime: String,
+}
+
+/// 请求体按顺序拆成的小段。文件到发送时才边读边发，不会整个放进内存。
+#[derive(Clone, Debug)]
+pub enum Piece {
+    Text(String),
+    File(PathBuf),
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Body {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+/// 当文字用；文件和 multipart 表单没有对应的文字。
+impl std::ops::Deref for Body {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        if let Self::Text(text) = self { text } else { "" }
+    }
+}
+
+impl Body {
+    fn pieces(&self) -> Vec<Piece> {
+        let (boundary, parts) = match self {
+            Self::Text(text) => return vec![Piece::Text(text.clone())],
+            Self::File(path) => return vec![Piece::File(path.clone())],
+            Self::Form { boundary, parts } => (boundary, parts),
+        };
+        // 名称里的引号和换行会破坏格式，和浏览器一样转义
+        let safe = |text: &str| text.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+        let mut out = vec![];
+        for part in parts {
+            let mut head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"", safe(&part.name));
+            if let Piece::File(path) = &part.content {
+                head += &format!("; filename=\"{}\"", safe(&short_name(path)));
+            }
+            if !part.mime.is_empty() {
+                head += &format!("\r\nContent-Type: {}", part.mime.replace(['\r', '\n'], " "));
+            }
+            out.extend([Piece::Text(head + "\r\n\r\n"), part.content.clone(), Piece::Text("\r\n".into())]);
+        }
+        out.push(Piece::Text(format!("--{boundary}--\r\n")));
+        out
+    }
+}
+
+impl Piece {
+    fn size(&self) -> Result<u64, String> {
+        match self {
+            Self::Text(text) => Ok(text.len() as u64),
+            Self::File(path) => std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()).ok_or_else(|| unreadable(path)),
+        }
+    }
+}
+
+fn total(pieces: &[Piece]) -> Result<u64, String> {
+    pieces.iter().map(Piece::size).sum()
+}
+
+fn unreadable(path: &Path) -> String {
+    format!("读不到文件 {}", path.display())
+}
+
+fn short_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// 实际发出的内容：请求行、包含默认值的全部请求头和请求体。
@@ -126,9 +222,26 @@ pub fn open(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<(Respon
         timing.push((phase, now - mark));
         mark = now;
     };
+    // 文件读不到就不用连了
+    let pieces = request.body.pieces();
+    let size = total(&pieces)?;
     let (mut stream, socket, target) = connect(&request.url, tls, &mut lap)?;
     let failed = |e: std::io::Error| format!("发送失败：{}", explain(&e));
-    stream.write_all(&encode(request, &target)?).map_err(failed)?;
+    let mut out = encode(request, &target, size)?;
+    for piece in &pieces {
+        match piece {
+            Piece::Text(text) => out.extend_from_slice(text.as_bytes()),
+            Piece::File(path) => {
+                stream.write_all(&out).map_err(failed)?;
+                out.clear();
+                let (file, size) = (std::fs::File::open(path).map_err(|_| unreadable(path))?, piece.size()?);
+                if std::io::copy(&mut file.take(size), &mut stream).map_err(failed)? != size {
+                    return Err(format!("文件 {} 在发送途中变了", path.display()));
+                }
+            }
+        }
+    }
+    stream.write_all(&out).map_err(failed)?;
     stream.flush().map_err(failed)?;
     lap(Phase::Send);
 
@@ -263,15 +376,15 @@ fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
 }
 
 /// 补上默认值以后的全部请求头，发送和展示都用它。
-fn full_headers(r: &Request, target: &Target) -> Vec<(String, String)> {
+fn full_headers(r: &Request, target: &Target, size: u64) -> Vec<(String, String)> {
     let Target { secure, host, port, .. } = target;
     let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     let host = if *port == if *secure { 443 } else { 80 } { host } else { format!("{host}:{port}") };
     let defaults = [("Host", host.as_str()), ("User-Agent", "Roundtrip/0.1"), ("Accept", "*/*"), ("Accept-Encoding", "identity"), ("Connection", "close")];
     let mut headers: Vec<_> = defaults.into_iter().filter(|(k, _)| find(&r.headers, k).is_none()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
     headers.extend(r.headers.iter().cloned());
-    if (!r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")) && find(&r.headers, "Content-Length").is_none() {
-        headers.push(("Content-Length".into(), r.body.len().to_string()));
+    if (size > 0 || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")) && find(&r.headers, "Content-Length").is_none() {
+        headers.push(("Content-Length".into(), size.to_string()));
     }
     headers
 }
@@ -280,15 +393,25 @@ fn request_line(r: &Request, target: &Target) -> String {
     format!("{} {} HTTP/1.1", r.method, target.path)
 }
 
-pub fn sent(r: Request) -> Result<Sent, String> {
+/// 用来展示的内容；文件只写名字和大小。
+pub fn sent(r: &Request) -> Result<Sent, String> {
     let (secure, host, port, path) = split_url(&r.url)?;
     let target = Target { secure, host, port, path };
-    Ok(Sent { line: request_line(&r, &target), headers: full_headers(&r, &target), body: r.body })
+    let pieces = r.body.pieces();
+    let mut body = String::new();
+    for piece in &pieces {
+        match piece {
+            Piece::Text(text) => body += text,
+            Piece::File(path) => body += &format!("<{}, {} B>", short_name(path), piece.size()?),
+        }
+    }
+    Ok(Sent { line: request_line(r, &target), headers: full_headers(r, &target, total(&pieces)?), body })
 }
 
-fn encode(r: &Request, target: &Target) -> Result<Vec<u8>, String> {
+/// 请求行和请求头。
+fn encode(r: &Request, target: &Target, size: u64) -> Result<Vec<u8>, String> {
     let mut head = format!("{}\r\n", request_line(r, target));
-    for (k, v) in full_headers(r, target) {
+    for (k, v) in full_headers(r, target, size) {
         // 防止换行混进请求头
         if k.is_empty() || !k.bytes().all(|b| b.is_ascii_graphic() && b != b':') || v.contains(['\r', '\n']) {
             return Err(format!("请求头 {k} 无效"));
@@ -296,9 +419,7 @@ fn encode(r: &Request, target: &Target) -> Result<Vec<u8>, String> {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    let mut out = head.into_bytes();
-    out.extend_from_slice(r.body.as_bytes());
-    Ok(out)
+    Ok(head.into_bytes())
 }
 
 type Head = (u16, String, Vec<(String, String)>);

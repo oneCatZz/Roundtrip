@@ -1,6 +1,9 @@
 //! 识别并导入 cURL、Postman 集合和 OpenAPI（JSON 或 YAML），以及导出 cURL。
 
-use crate::model::{Auth, AuthKind, Endpoint, Pair, Protocol};
+use crate::{
+    http::{Body, Piece},
+    model::{Auth, AuthKind, BodyKind, Endpoint, Field, Pair, Protocol},
+};
 use serde_json::Value;
 
 pub fn is_curl(text: &str) -> bool {
@@ -41,6 +44,15 @@ fn split_query(url: &str) -> (String, Vec<Pair>) {
         Pair::new(decode(k), decode(v))
     });
     (base.into(), pairs.collect())
+}
+
+/// 拆开 `a=1&b=2` 这样的请求体；不像表单就返回 None。
+pub fn form_fields(text: &str) -> Option<Vec<Field>> {
+    let pair = |part: &str| {
+        let (k, v) = part.split_once('=')?;
+        (!k.is_empty() && !k.contains(['"', '<', '\n'])).then(|| Field::from(Pair::new(decode(k), decode(v))))
+    };
+    text.trim().split('&').filter(|p| !p.is_empty()).map(pair).collect()
 }
 
 fn decode(text: &str) -> String {
@@ -146,6 +158,43 @@ fn words(text: &str) -> Vec<String> {
     out
 }
 
+/// curl -F 的一项：`名称=值`、`名称=@路径`，后面可以跟 `;type=`。
+fn curl_field(text: &str) -> Option<Field> {
+    let (name, rest) = text.split_once('=')?;
+    let mut field: Field = Pair::new(name, "").into();
+    field.file = rest.starts_with('@');
+    let rest = if field.file { &rest[1..] } else { rest };
+    let options = if let Some(inner) = rest.strip_prefix('"') {
+        let (mut end, mut escaped) = (inner.len(), false);
+        for (at, c) in inner.char_indices() {
+            if escaped {
+                // 只有引号和反斜杠需要转义，Windows 路径里单独的反斜杠要留着
+                if !matches!(c, '"' | '\\') {
+                    field.value.push('\\');
+                }
+                field.value.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                end = at + 1;
+                break;
+            } else {
+                field.value.push(c);
+            }
+        }
+        &inner[end..]
+    } else {
+        let end = rest.find(if field.file { ";" } else { ";type=" }).unwrap_or(rest.len());
+        field.value = rest[..end].into();
+        &rest[end..]
+    };
+    if let Some(mime) = options.split(';').find_map(|o| o.trim().strip_prefix("type=")) {
+        field.mime = mime.into();
+    }
+    Some(field)
+}
+
 fn curl(text: &str) -> Result<Endpoint, String> {
     let mut e = Endpoint { folder: "导入".into(), ..Default::default() };
     let (mut url, mut data, mut as_query) = (String::new(), Vec::<String>::new(), false);
@@ -154,7 +203,7 @@ fn curl(text: &str) -> Result<Endpoint, String> {
         // -XPOST 和 --request=POST 这样连写的
         let (flag, inline) = if let Some((flag, value)) = arg.split_once('=').filter(|_| arg.starts_with("--")) {
             (flag.to_string(), Some(value.to_string()))
-        } else if arg.len() > 2 && !arg.starts_with("--") && ["-X", "-H", "-d", "-u", "-b", "-A", "-e"].contains(&arg.get(..2).unwrap_or_default()) {
+        } else if arg.len() > 2 && !arg.starts_with("--") && ["-X", "-H", "-d", "-F", "-u", "-b", "-A", "-e"].contains(&arg.get(..2).unwrap_or_default()) {
             (arg[..2].to_string(), Some(arg[2..].to_string()))
         } else {
             (arg, None)
@@ -167,7 +216,14 @@ fn curl(text: &str) -> Result<Endpoint, String> {
                     e.headers.push(Pair::new(k.trim(), v.trim()));
                 }
             }
-            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" | "--data-urlencode" => data.push(value()),
+            "-d" | "--data" | "--data-binary" | "--data-ascii" => {
+                let value = value();
+                match value.strip_prefix('@') {
+                    Some(path) => e.file = path.into(),
+                    None => data.push(value),
+                }
+            }
+            "--data-raw" | "--data-urlencode" => data.push(value()),
             "--json" => {
                 data.push(value());
                 e.headers.push(Pair::new("Content-Type", "application/json"));
@@ -183,7 +239,8 @@ fn curl(text: &str) -> Result<Endpoint, String> {
             "-G" | "--get" => as_query = true,
             "-I" | "--head" => e.method = "HEAD".into(),
             "--url" => url = value(),
-            "-F" | "--form" => return Err("暂时不支持导入 multipart 表单（-F）".into()),
+            "-F" | "--form" => e.form.extend(curl_field(&value())),
+            "--form-string" => e.form.extend(value().split_once('=').map(|(k, v)| Field::from(Pair::new(k, v)))),
             "-o" | "--output" | "-m" | "--max-time" | "--connect-timeout" | "-x" | "--proxy" | "--cacert" | "--cert" | "--key" | "-w" | "--write-out" | "--retry" => {
                 value();
             }
@@ -204,11 +261,17 @@ fn curl(text: &str) -> Result<Endpoint, String> {
     } else {
         e.body = pretty(&body);
     }
+    if !e.form.is_empty() {
+        e.kind = BodyKind::Multipart;
+    } else if !e.file.is_empty() && e.body.is_empty() {
+        e.kind = BodyKind::File;
+    }
+    let empty = e.body.is_empty() && e.kind == BodyKind::Text;
     if e.method.is_empty() {
-        e.method = if e.body.is_empty() { "GET".into() } else { "POST".into() };
+        e.method = if empty { "GET".into() } else { "POST".into() };
     }
     // curl 默认的表单类型要写出来，否则含义会变
-    if !e.body.is_empty() && !e.headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-type")) {
+    if !empty && e.kind != BodyKind::Multipart && !e.headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-type")) {
         e.headers.push(Pair::new("Content-Type", "application/x-www-form-urlencoded"));
     }
     if let Some(ix) = e.headers.iter().position(|h| h.name.eq_ignore_ascii_case("authorization") && h.value.starts_with("Bearer ")) {
@@ -224,11 +287,28 @@ fn curl(text: &str) -> Result<Endpoint, String> {
 pub fn to_curl(request: &crate::http::Request) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let mut out = format!("curl -X {} {}", request.method, q(&request.url));
+    let form = matches!(request.body, Body::Form { .. });
     for (k, v) in &request.headers {
-        out += &format!(" \\\n  -H {}", q(&format!("{k}: {v}")));
+        // 表单的 Content-Type 由 curl 自己带上，分隔符才对得上
+        if !form || !k.eq_ignore_ascii_case("content-type") {
+            out += &format!(" \\\n  -H {}", q(&format!("{k}: {v}")));
+        }
     }
-    if !request.body.is_empty() {
-        out += &format!(" \\\n  --data-raw {}", q(&request.body));
+    match &request.body {
+        Body::Text(text) if text.is_empty() => {}
+        Body::Text(text) => out += &format!(" \\\n  --data-raw {}", q(text)),
+        Body::File(path) => out += &format!(" \\\n  --data-binary {}", q(&format!("@{}", path.display()))),
+        Body::Form { parts, .. } => {
+            let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+            for part in parts {
+                let (name, mime) = (&part.name, &part.mime);
+                out += &match &part.content {
+                    Piece::Text(text) if mime.is_empty() => format!(" \\\n  --form-string {}", q(&format!("{name}={text}"))),
+                    Piece::Text(text) => format!(" \\\n  -F {}", q(&format!("{name}={};type={mime}", quoted(text)))),
+                    Piece::File(path) => format!(" \\\n  -F {}", q(&format!("{name}=@{};type={mime}", quoted(&path.display().to_string())))),
+                };
+            }
+        }
     }
     out
 }
@@ -278,10 +358,30 @@ fn walk(items: Option<&Vec<Value>>, folder: &str, auth: &Value, depth: usize, ou
                 e.variables = pretty(&text(&body["graphql"]["variables"]));
             }
             Some("urlencoded") => {
-                e.body = rows(&body["urlencoded"]).iter().filter(|p| p.on).map(|p| format!("{}={}", p.name, p.value)).collect::<Vec<_>>().join("&");
-                e.headers.push(Pair::new("Content-Type", "application/x-www-form-urlencoded"));
+                e.kind = BodyKind::Form;
+                e.form = rows(&body["urlencoded"]).into_iter().map(Field::from).collect();
             }
-            _ => e.body = pretty(&text(&body["raw"])),
+            Some("formdata") => {
+                e.kind = BodyKind::Multipart;
+                for (item, pair) in body["formdata"].as_array().into_iter().flatten().zip(rows(&body["formdata"])) {
+                    let field = Field { file: item["type"] == "file", mime: text(&item["contentType"]), ..pair.into() };
+                    // 一项可以选了好几个文件
+                    match &item["src"] {
+                        Value::Array(list) if field.file && !list.is_empty() => e.form.extend(list.iter().map(|src| Field { value: text(src), ..field.clone() })),
+                        src if field.file => e.form.push(Field { value: text(src), ..field }),
+                        _ => e.form.push(field),
+                    }
+                }
+            }
+            Some("file") => (e.kind, e.file) = (BodyKind::File, text(&body["file"]["src"])),
+            _ => {
+                e.body = pretty(&text(&body["raw"]));
+                match body["options"]["raw"]["language"].as_str() {
+                    Some("json") => e.kind = BodyKind::Json,
+                    Some("xml") => e.kind = BodyKind::Xml,
+                    _ => {}
+                }
+            }
         }
         let auth = if request["auth"].is_object() { &request["auth"] } else { auth };
         let field = |kind: &str, key: &str| match &auth[kind] {
@@ -328,10 +428,16 @@ fn openapi(doc: &Value) -> Vec<Endpoint> {
                 match p["in"].as_str() {
                     Some("query") => e.params.push(pair),
                     Some("header") => e.headers.push(pair),
+                    Some("formData") => e.form.push(Field { file: p["type"] == "file", ..pair.into() }),
                     _ => {}
                 }
             }
-            let content = &resolve(doc, &op["requestBody"])["content"]["application/json"];
+            if !e.form.is_empty() {
+                let multipart = op["consumes"][0] == "multipart/form-data" || e.form.iter().any(|f| f.file);
+                e.kind = if multipart { BodyKind::Multipart } else { BodyKind::Form };
+            }
+            let media = &resolve(doc, &op["requestBody"])["content"];
+            let content = &media["application/json"];
             let legacy = op["parameters"].as_array().into_iter().flatten().map(|p| resolve(doc, p)).find(|p| p["in"] == "body");
             let body = if !content["example"].is_null() {
                 Some(content["example"].clone())
@@ -342,7 +448,16 @@ fn openapi(doc: &Value) -> Vec<Endpoint> {
             };
             if let Some(body) = body {
                 e.body = serde_json::to_string_pretty(&body).unwrap_or_default();
-                e.headers.push(Pair::new("Content-Type", "application/json"));
+                e.kind = BodyKind::Json;
+            } else if let Some(kind) = [BodyKind::Multipart, BodyKind::Form].into_iter().find(|k| media[k.mime().unwrap_or_default()].is_object()) {
+                e.kind = kind;
+                let schema = resolve(doc, &media[kind.mime().unwrap_or_default()]["schema"]);
+                for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+                    let field = resolve(doc, field);
+                    let file = [field, resolve(doc, &field["items"])].iter().any(|f| f["format"] == "binary" || !f["contentMediaType"].is_null());
+                    let value = [&field["example"], &field["default"]].into_iter().find(|v| !v.is_null()).map(text).unwrap_or_default();
+                    e.form.push(Field { file, ..Pair::new(name.as_str(), if file { String::new() } else { value }).into() });
+                }
             }
             out.push(e);
         }

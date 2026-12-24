@@ -4,7 +4,7 @@ use crate::{
     http::{self, Event, Live, Response, Sent},
     i18n::{t, tf, tr},
     import,
-    model::{self, Assert, Auth, AuthKind, Checked, Endpoint, Op, Pair, Protocol, Vars},
+    model::{self, Assert, Auth, AuthKind, BodyKind, Checked, Endpoint, Field, Op, Pair, Protocol, Vars},
     settings::Prefs,
     shell::{toast, toast_with},
     store::{Env, Settings, Workspace},
@@ -44,6 +44,10 @@ pub struct Row {
     pub on: bool,
     pub name: Entity<InputState>,
     pub value: Entity<InputState>,
+    /// 表单里选了文件的一项，`value` 是路径。
+    pub file: bool,
+    /// 表单里这一项自己的 Content-Type。
+    pub mime: String,
 }
 
 pub struct AssertRow {
@@ -57,6 +61,7 @@ pub struct AssertRow {
 pub enum Rows {
     Params,
     Headers,
+    Form,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -168,6 +173,9 @@ pub struct Roundtrip {
     pub url: Entity<InputState>,
     pub params: Vec<Row>,
     pub headers: Vec<Row>,
+    pub kind: BodyKind,
+    pub form: Vec<Row>,
+    pub file: String,
     pub asserts: Vec<AssertRow>,
     pub auth: AuthKind,
     pub auth_name: Entity<InputState>,
@@ -303,6 +311,9 @@ impl Roundtrip {
             url,
             params: vec![],
             headers: vec![],
+            kind: BodyKind::None,
+            form: vec![],
+            file: String::new(),
             asserts: vec![],
             auth: AuthKind::None,
             auth_name,
@@ -465,7 +476,12 @@ impl Roundtrip {
 
     pub fn row(&mut self, pair: &Pair, window: &mut Window, cx: &mut Context<Self>) -> Row {
         self.next += 1;
-        Row { id: self.next, on: pair.on, name: self.input(&pair.name, "名称", window, cx), value: self.input(&pair.value, "值", window, cx) }
+        Row { id: self.next, on: pair.on, name: self.input(&pair.name, "名称", window, cx), value: self.input(&pair.value, "值", window, cx), file: false, mime: String::new() }
+    }
+
+    pub fn form_row(&mut self, field: &Field, window: &mut Window, cx: &mut Context<Self>) -> Row {
+        let pair = Pair { on: field.on, name: field.name.clone(), value: field.value.clone() };
+        Row { file: field.file, mime: field.mime.clone(), ..self.row(&pair, window, cx) }
     }
 
     pub fn assert_row(&mut self, assert: &Assert, window: &mut Window, cx: &mut Context<Self>) -> AssertRow {
@@ -477,6 +493,7 @@ impl Roundtrip {
         match kind {
             Rows::Params => &mut self.params,
             Rows::Headers => &mut self.headers,
+            Rows::Form => &mut self.form,
         }
     }
 
@@ -485,11 +502,13 @@ impl Roundtrip {
         let text = |state: &Entity<InputState>| state.read(cx).value().to_string();
         let read = |rows: &[Row]| rows.iter().map(|r| Pair { on: r.on, name: text(&r.name), value: text(&r.value) }).filter(|p| !p.name.is_empty() || !p.value.is_empty()).collect();
         let (params, headers) = (read(&self.params), read(&self.headers));
+        let form = self.form.iter().map(|r| Field { on: r.on, name: text(&r.name), value: text(&r.value), file: r.file, mime: r.mime.clone() }).filter(|f| !f.name.is_empty() || !f.value.is_empty()).collect();
+        let (kind, file) = (self.kind, self.file.clone());
         let asserts = self.asserts.iter().map(|a| Assert { source: text(&a.source), op: a.op, expect: text(&a.expect) }).filter(|a| !a.source.is_empty()).collect();
         let auth = if self.auth == AuthKind::None { Auth::default() } else { Auth { kind: self.auth, name: if self.auth == AuthKind::Bearer { String::new() } else { text(&self.auth_name) }, secret: text(&self.auth_secret) } };
         let (url, body, variables, method) = (text(&self.url), self.body.read(cx).value().to_string(), self.variables.read(cx).value().to_string(), self.method.clone());
         let Some(endpoint) = self.current.and_then(|id| self.ws.get_mut(id)) else { return };
-        *endpoint = Endpoint { url, params, headers, asserts, auth, body, variables, method, ..std::mem::take(endpoint) };
+        *endpoint = Endpoint { url, params, headers, asserts, auth, kind, body, form, file, variables, method, ..std::mem::take(endpoint) };
     }
 
     /// 把当前接口的内容放到界面上。
@@ -497,6 +516,11 @@ impl Roundtrip {
         let endpoint = self.endpoint().cloned().unwrap_or_default();
         self.row_events.clear();
         self.method = endpoint.method.clone();
+        // 什么都没填过的，等选了类型再编辑
+        let blank = endpoint.protocol == Protocol::Http && endpoint.kind == BodyKind::Text && endpoint.body.is_empty() && endpoint.content_type().is_none();
+        self.kind = if blank { BodyKind::None } else { endpoint.kind };
+        self.form = endpoint.form.iter().map(|f| self.form_row(f, window, cx)).collect();
+        self.file = endpoint.file.clone();
         self.auth = endpoint.auth.kind;
         self.reveal_auth = false;
         self.url.update(cx, |s, cx| s.set_value(endpoint.url, window, cx));
@@ -615,7 +639,13 @@ impl Roundtrip {
     /// 加入一批接口并打开第一个，返回数量。
     pub fn add_all(&mut self, list: Vec<Endpoint>, window: &mut Window, cx: &mut Context<Self>) -> usize {
         self.flush(cx);
-        let ids: Vec<usize> = list.into_iter().map(|e| self.ws.add(e)).collect();
+        let ids: Vec<usize> = list
+            .into_iter()
+            .map(|mut e| {
+                e.infer_body();
+                self.ws.add(e)
+            })
+            .collect();
         let saved = ids.iter().try_for_each(|id| self.ws.save(*id));
         self.report(saved, window, cx);
         self.filter.update(cx, |s, cx| s.set_value("", window, cx));
@@ -763,14 +793,64 @@ impl Roundtrip {
             AuthKind::Key if name.is_empty() => return Err("API Key 还没有填请求头名称".into()),
             AuthKind::Key => headers.push((name, secret)),
         }
-        let mut request = http::Request { method: endpoint.method.clone(), url: Self::resolved_url(endpoint, vars), headers, body: String::new() };
+        let mut request = http::Request { method: endpoint.method.clone(), url: Self::resolved_url(endpoint, vars), headers, body: http::Body::default() };
         match endpoint.protocol {
-            Protocol::Http => request.body = sub(model::without_comments(&endpoint.body).as_deref().unwrap_or(&endpoint.body))?,
+            Protocol::Http => {
+                let typed = request.headers.iter().position(|(k, _)| model::is_type(k));
+                let fields = endpoint.form.iter().filter(|f| f.on && !f.name.trim().is_empty());
+                let mut mime = endpoint.kind.mime().map(str::to_string);
+                request.body = match endpoint.kind {
+                    BodyKind::None => http::Body::default(),
+                    BodyKind::Json | BodyKind::Xml | BodyKind::Text => sub(model::without_comments(&endpoint.body).as_deref().unwrap_or(&endpoint.body))?.into(),
+                    BodyKind::File => {
+                        let path = sub(endpoint.file.trim())?;
+                        if path.is_empty() {
+                            return Err("请求体还没有选择文件".into());
+                        }
+                        mime = Some(model::mime_of(&path).into());
+                        http::Body::File(path.into())
+                    }
+                    BodyKind::Form => {
+                        let mut pairs = vec![];
+                        for f in fields {
+                            if f.file {
+                                return Err(format!("字段 {} 是文件，请求体类型要改成 multipart 表单", f.name));
+                            }
+                            pairs.push(format!("{}={}", encode_form(&sub(&f.name)?), encode_form(&sub(&f.value)?)));
+                        }
+                        pairs.join("&").into()
+                    }
+                    BodyKind::Multipart => {
+                        let mut parts = vec![];
+                        for f in fields {
+                            let value = sub(&f.value)?;
+                            if f.file && value.trim().is_empty() {
+                                return Err(format!("字段 {} 还没有选择文件", f.name));
+                            }
+                            let mime = if f.file && f.mime.is_empty() { model::mime_of(&value).into() } else { f.mime.clone() };
+                            let content = if f.file { http::Piece::File(value.into()) } else { http::Piece::Text(value) };
+                            parts.push(http::Part { name: sub(&f.name)?, content, mime });
+                        }
+                        // 自己写了分隔符就用它，只写了类型就补上
+                        let own = typed.and_then(|at| request.headers[at].1.split_once("boundary=")).map(|(_, b)| b.split(';').next().unwrap_or_default().trim().trim_matches('"').to_string());
+                        let boundary = own.clone().filter(|b| !b.is_empty()).unwrap_or_else(boundary);
+                        mime = Some(format!("multipart/form-data; boundary={boundary}"));
+                        if let Some(at) = typed.filter(|at| own.is_none() && request.headers[*at].1.trim().to_ascii_lowercase().starts_with("multipart/")) {
+                            let value = &mut request.headers[at].1;
+                            *value = format!("{}; boundary={boundary}", value.trim_end_matches([';', ' ']));
+                        }
+                        http::Body::Form { boundary, parts }
+                    }
+                };
+                if let (Some(mime), None) = (mime, typed) {
+                    request.headers.push(("Content-Type".into(), mime));
+                }
+            }
             Protocol::Graphql => {
                 let variables = sub(&endpoint.variables)?;
                 let variables: serde_json::Value = if variables.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&variables).map_err(|_| "GraphQL 变量不是有效的 JSON")? };
                 request.method = "POST".into();
-                request.body = serde_json::json!({ "query": endpoint.body, "variables": variables }).to_string();
+                request.body = serde_json::json!({ "query": endpoint.body, "variables": variables }).to_string().into();
                 if !request.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
                     request.headers.push(("Content-Type".into(), "application/json".into()));
                 }
@@ -837,6 +917,7 @@ impl Roundtrip {
         let (tls, mut asserts) = (self.tls.clone(), endpoint.asserts.clone());
         cx.background_spawn(async move {
             let request = request?;
+            let sent = http::sent(&request)?;
             let (response, feed) = http::open(&request, tls)?;
             if feed.is_some() {
                 asserts.clear();
@@ -844,7 +925,7 @@ impl Roundtrip {
             // 有断言用到 JSON 路径才解析整个响应体
             let json = asserts.iter().any(|a| a.source.trim().starts_with('$')).then(|| serde_json::from_slice(&response.body).ok()).flatten();
             let checks = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
-            Ok((Outcome { sent: http::sent(request)?, views: crate::response::views(&response), response, checks }, feed))
+            Ok((Outcome { sent, views: crate::response::views(&response), response, checks }, feed))
         })
     }
 
@@ -987,6 +1068,20 @@ fn escape(text: &str) -> String {
         }
         out
     })
+}
+
+/// urlencoded 表单里的转义，中文也要编码。
+fn encode_form(text: &str) -> String {
+    text.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-_.*".contains(&b) { out.push(b as char) } else { out.push_str(&format!("%{b:02X}")) }
+        out
+    })
+}
+
+/// multipart 表单的分隔符，每次都不一样，免得和内容撞上。
+fn boundary() -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    format!("----Roundtrip{:016x}", std::hash::RandomState::new().build_hasher().finish())
 }
 
 #[cfg(test)]
