@@ -86,7 +86,7 @@ impl Roundtrip {
     }
 
     fn nothing_open(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        empty(t("没有打开的请求"), t("从左侧选一个，或者新建。"), cx)
+        empty(t("没有打开的请求"), tf("从左侧选一个、新建，或者按 {} 粘贴 cURL 命令。", &[if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }]), cx)
             .child(Button::new("empty-new").primary().mt_3().label(t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx))))
     }
 
@@ -128,10 +128,7 @@ impl Roundtrip {
                 }))))
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
                 .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
-                .child(picker("env", Some(t("当前环境")), None, envs, self.env_index(), cx, |this, ix, _, cx| {
-                    this.settings.env = this.ws.envs[ix].name.clone();
-                    this.touch(cx);
-                })),
+                .child(picker("env", Some(t("当前环境")), None, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
         )
     }
 
@@ -268,6 +265,7 @@ impl Roundtrip {
         }
         entries.push((t("新建请求"), Glyph::Plus, Rc::new(|this, window, cx| this.edit_dialog(None, window, cx))));
         entries.push((t("导入接口"), Glyph::Import, Rc::new(|this, window, cx| this.import_dialog(window, cx))));
+        entries.push((t("粘贴 cURL 新建请求"), Glyph::Import, Rc::new(|this, window, cx| this.paste_curl(window, cx))));
         entries.push((t("运行批量测试"), Glyph::Play, Rc::new(|this, _, cx| {
             this.go(Page::Tests, cx);
             if this.runner.task.is_none() {

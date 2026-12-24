@@ -14,6 +14,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         dialog::DialogButtonProps,
         input::{Input, InputState},
+        tab::TabBar,
         *,
     },
     prelude::FluentBuilder as _,
@@ -110,38 +111,42 @@ impl Roundtrip {
         let (muted, line) = (cx.theme().muted_foreground, cx.theme().border);
         let mono = cx.theme().mono_font_family.clone();
         let current = self.env_index();
-        let head = page_head(t("环境变量"), t("在任何输入框写 {{名称}} 引用。名称里带 token、password、secret、key 的值存进系统钥匙串，不写入文件。"), cx)
-            .child(div().w(px(130.)).child(Input::new(&self.new_var).aria_label(t("变量名"))))
-            .child(Button::new("add-var").outline().label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))))
-            .child(Button::new("add-env").outline().label(t("添加环境")).on_click(cx.listener(|this, _, window, cx| this.env_dialog(None, window, cx))));
-        let cell = || div().w(px(230.)).flex_shrink_0();
-        let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
         let many = self.ws.envs.len() > 1;
-        let titles = row().text_color(muted).child(div().w(px(130.)).flex_shrink_0().child(t("名称"))).children(self.ws.envs.iter().enumerate().map(|(ix, env)| {
-            cell().child(
-                h_flex()
-                    .gap_1()
-                    .child(div().min_w_0().truncate().child(if many && ix == current { tf("{}（当前）", &[&env.name]) } else { env.name.clone() }))
-                    .child(Button::new(("edit-env", ix)).ghost().xsmall().icon(Glyph::Pencil).tooltip(t("重命名")).on_click(cx.listener(move |this, _, window, cx| this.env_dialog(Some(ix), window, cx))))
-                    .when(many || !self.env_rows.is_empty(), |e| e.child(Button::new(("drop-env", ix)).ghost().xsmall().icon(IconName::Close).tooltip(t("删除环境")).on_click(cx.listener(move |this, _, window, cx| this.drop_env(ix, window, cx))))),
-            )
-        }));
+        let hint = v_flex()
+            .child(t("请求里写 {{变量名}}，发送时换成当前环境里的值。比如测试和生产的地址不同，就各建一个环境，切换后同一个请求发到不同的地址。"))
+            .child(t("名称里带 token、password、secret、key 的值存进系统钥匙串，不写入文件。"));
+        let names: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
+        let envs = TabBar::new("env-tabs").segmented().max_w_full().selected_index(current).children(names).on_click(cx.listener(|this, ix: &usize, window, cx| this.set_env(*ix, window, cx)));
+        let bar = h_flex()
+            .px_6()
+            .pb_3()
+            .gap_2()
+            .flex_shrink_0()
+            .child(div().flex_shrink_0().text_color(muted).child(t("当前环境")))
+            .child(div().min_w_0().child(envs))
+            .child(Button::new("edit-env").ghost().small().icon(Glyph::Pencil).tooltip(t("重命名环境")).on_click(cx.listener(move |this, _, window, cx| this.env_dialog(Some(current), window, cx))))
+            .when(many || !self.env_rows.is_empty(), |e| e.child(Button::new("drop-env").ghost().small().icon(IconName::Close).tooltip(t("删除环境")).on_click(cx.listener(move |this, _, window, cx| this.drop_env(current, window, cx)))))
+            .child(Button::new("add-env").outline().small().label(t("添加环境")).on_click(cx.listener(|this, _, window, cx| this.env_dialog(None, window, cx))));
+        let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
+        let name_cell = || div().w(px(200.)).flex_shrink_0();
+        let value_cell = || div().flex_1().min_w_0().max_w(px(560.));
+        let titles = row().text_color(muted).child(name_cell().child(t("变量名"))).child(value_cell().child(t("值")));
+        let drop_tip = if many { t("从所有环境删除这个变量") } else { t("删除变量") };
         let rows = self.env_rows.iter().enumerate().map(|(at, var)| {
             let secret = is_secret(&var.name);
             row()
-                .child(div().w(px(130.)).flex_shrink_0().truncate().font_family(mono.clone()).child(var.name.clone()))
-                .children(var.values.iter().map(|v| cell().font_family(mono.clone()).child(Input::new(v).small().aria_label(var.name.clone()))))
+                .child(name_cell().truncate().font_family(mono.clone()).child(var.name.clone()))
+                .child(value_cell().font_family(mono.clone()).child(Input::new(&var.value).small().aria_label(var.name.clone())))
                 .when(secret, |e| {
                     e.child(Button::new(("show-var", at)).ghost().xsmall().icon(if var.reveal { IconName::EyeOff } else { IconName::Eye }).tooltip(if var.reveal { t("隐藏") } else { t("显示") }).on_click(cx.listener(move |this, _, window, cx| {
                         let Some(row) = this.env_rows.get_mut(at) else { return };
                         row.reveal = !row.reveal;
-                        for value in &row.values {
-                            value.update(cx, |s, cx| s.set_masked(!row.reveal, window, cx));
-                        }
+                        let masked = !row.reveal;
+                        row.value.update(cx, |s, cx| s.set_masked(masked, window, cx));
                         cx.notify();
                     })))
                 })
-                .child(Button::new(("drop-var", at)).ghost().xsmall().icon(IconName::Close).tooltip(t("删除变量")).on_click(cx.listener(move |this, _, window, cx| {
+                .child(Button::new(("drop-var", at)).ghost().xsmall().icon(IconName::Close).tooltip(drop_tip.clone()).on_click(cx.listener(move |this, _, window, cx| {
                     let Some(name) = this.env_rows.get(at).map(|r| r.name.clone()) else { return };
                     this.ws.forget_var(&name);
                     this.load_env_rows(window, cx);
@@ -149,8 +154,12 @@ impl Roundtrip {
                 })))
         });
         let rows: Vec<_> = rows.collect();
-        v_flex().size_full().child(head).child(
-            v_flex().id("envs").flex_1().min_h_0().overflow_scroll().child(titles).children(rows),
+        let adding = row()
+            .child(name_cell().child(Input::new(&self.new_var).small().aria_label(t("变量名"))))
+            .child(value_cell().child(Input::new(&self.new_value).small().aria_label(t("值"))))
+            .child(Button::new("add-var").outline().small().label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
+        v_flex().size_full().child(page_head(t("环境变量"), hint, cx)).child(bar).child(
+            v_flex().id("envs").flex_1().min_h_0().overflow_y_scroll().child(titles).children(rows).child(adding),
         )
     }
 
@@ -195,6 +204,8 @@ impl Roundtrip {
             }
             None => {
                 let vars: Vars = self.env_rows.iter().map(|r| (r.name.clone(), String::new())).collect();
+                // 新建完就切过去，接着填值
+                self.settings.env = name.clone();
                 self.ws.envs.push(Env { name, vars });
             }
         }

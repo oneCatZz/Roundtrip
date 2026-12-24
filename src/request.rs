@@ -74,6 +74,7 @@ impl Roundtrip {
             div().px_3().child(badge(self.endpoint().map_or("", |e| e.badge()), cx))
         };
         let view = cx.entity();
+        let importer = view.clone();
         let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| Self::endpoint_menu(&view, id, menu));
         panel(cx)
             .flex()
@@ -83,7 +84,7 @@ impl Roundtrip {
             .px(px(6.))
             .gap_1()
             .child(method)
-            .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址"))))
+            .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
             .child(more)
             .child(
                 Button::new("send")
@@ -253,7 +254,10 @@ impl Roundtrip {
                 }
                 cx.notify();
             },
-        ));
+        ))
+        .when(self.req_tab == ReqTab::Body && protocol == Protocol::Http, |bar| {
+            bar.suffix(Button::new("format-body").ghost().small().label(t("格式化 JSON")).tooltip(t("可以写 // 和 /* */ 注释，发送时会去掉")).on_click(cx.listener(|this, _, window, cx| this.format_body(window, cx))))
+        });
         let editor = |state, label: SharedString| Editor::new(state).font(self.code_font(cx)).appearance(false).h_full().aria_label(label);
         let content = match self.req_tab {
             ReqTab::Params => self.table(Rows::Params, cx).into_any_element(),
@@ -292,6 +296,21 @@ impl Roundtrip {
 
     pub fn code_font(&self, cx: &App) -> Font {
         Font { family: cx.theme().mono_font_family.clone(), ..crate::theme::font(&self.settings.code, true, self.settings.ligatures, &self.fonts) }
+    }
+
+    fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.body.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        match crate::model::pretty_json(&text) {
+            Ok(pretty) if pretty == text => {}
+            Ok(pretty) => {
+                self.body.update(cx, |s, cx| s.replace_all(pretty, window, cx));
+                self.touch(cx);
+            }
+            Err(line) => window.push_notification((notification::NotificationType::Warning, tf("第 {} 行附近不是有效的 JSON", &[&line.to_string()])), cx),
+        }
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {

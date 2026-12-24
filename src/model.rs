@@ -162,8 +162,7 @@ pub fn missing<'a>(text: &'a str, vars: &Vars) -> Option<&'a str> {
     while let Some(start) = rest.find("{{") {
         let len = rest[start + 2..].find("}}")?;
         let name = rest[start + 2..start + 2 + len].trim();
-        let valid = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
-        if valid && !vars.contains_key(name) {
+        if is_name(name) && !vars.contains_key(name) {
             return Some(name);
         }
         rest = &rest[start + 2 + len + 2..];
@@ -171,9 +170,137 @@ pub fn missing<'a>(text: &'a str, vars: &Vars) -> Option<&'a str> {
     None
 }
 
+fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c))
+}
+
 pub fn is_secret(name: &str) -> bool {
     let name = name.to_lowercase();
     ["token", "password", "secret", "key"].iter().any(|word| name.contains(word))
+}
+
+// ---- 带注释的 JSON ----
+
+/// 开头如果是 `{{变量}}`，返回它的长度。
+fn variable(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("{{")?;
+    let end = rest.find("}}")?;
+    is_name(rest[..end].trim()).then_some(end + 4)
+}
+
+fn is_comment(piece: &str) -> bool {
+    piece.starts_with("//") || piece.starts_with("/*")
+}
+
+/// 切成小段：字符串、`{{变量}}`、注释、空白、标点和其他字面量。不检查语法。
+fn pieces(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let len = if first == '"' {
+            let mut escaped = false;
+            let end = rest.char_indices().skip(1).find(|(_, c)| {
+                let end = *c == '"' && !escaped;
+                escaped = *c == '\\' && !escaped;
+                end
+            });
+            end.map(|(at, _)| at + 1)
+        } else if rest.starts_with("//") {
+            rest.find(['\r', '\n'])
+        } else if rest.starts_with("/*") {
+            rest[2..].find("*/").map(|at| at + 4)
+        } else if let Some(len) = variable(rest) {
+            Some(len)
+        } else if first.is_whitespace() {
+            rest.find(|c: char| !c.is_whitespace())
+        } else if "{}[]:,".contains(first) {
+            Some(1)
+        } else {
+            let skip = first.len_utf8();
+            rest[skip..].find(|c: char| c.is_whitespace() || "{}[]:,\"/".contains(c)).map(|at| at + skip)
+        };
+        let (piece, tail) = rest.split_at(len.unwrap_or(rest.len()));
+        out.push(piece);
+        rest = tail;
+    }
+    out
+}
+
+/// 后面第一段内容是不是收尾括号，也就是前面的逗号多余。
+fn closes(rest: &[&str]) -> bool {
+    rest.iter().find(|p| !is_comment(p) && !p.trim().is_empty()).is_some_and(|p| matches!(*p, "}" | "]"))
+}
+
+/// 去掉注释和多余的逗号；换行都留着，报错的行号才对得上原文。
+fn bare(list: &[&str]) -> String {
+    let mut out = String::new();
+    for (ix, piece) in list.iter().enumerate() {
+        if is_comment(piece) {
+            out.push(' ');
+            out.extend(piece.matches('\n'));
+        } else if *piece != "," || !closes(&list[ix + 1..]) {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+/// 不加引号的 `{{变量}}` 当成一个值；不是 JSON 就返回出错的行。
+fn check_json(text: &str) -> Result<(), usize> {
+    let plain: String = pieces(text).into_iter().map(|p| if variable(p).is_some() { "0" } else { p }).collect();
+    serde_json::from_str::<serde::de::IgnoredAny>(&plain).map(|_| ()).map_err(|e| e.line().max(1))
+}
+
+/// 带注释的 JSON 去掉注释后的样子。没有注释，或者去掉以后也不是 JSON，返回 None，内容照原样用。
+pub fn without_comments(text: &str) -> Option<String> {
+    let list = pieces(text);
+    if !list.iter().any(|p| is_comment(p)) {
+        return None;
+    }
+    let text = bare(&list);
+    check_json(&text).is_ok().then_some(text)
+}
+
+/// 重排缩进，保留注释、`{{变量}}` 和数字原来的写法；不是 JSON 就返回出错的行。
+pub fn pretty_json(text: &str) -> Result<String, usize> {
+    let list = pieces(text);
+    check_json(&bare(&list))?;
+    let commented = list.iter().any(|p| is_comment(p));
+    let (mut out, mut depth) = (String::new(), 0usize);
+    // due：下一段要另起一行；fresh：原文里这一段在新的一行；empty：括号刚打开
+    let (mut due, mut fresh, mut empty) = (false, false, false);
+    for (ix, &piece) in list.iter().enumerate() {
+        if piece.trim().is_empty() {
+            fresh |= piece.contains('\n');
+            continue;
+        }
+        // 有注释时留着多余的逗号，取消注释后还能直接用
+        if piece == "," && !commented && closes(&list[ix + 1..]) {
+            continue;
+        }
+        let comment = is_comment(piece);
+        if matches!(piece, "}" | "]") {
+            depth = depth.saturating_sub(1);
+            due = !empty;
+        } else if comment && fresh && !out.is_empty() {
+            due = true;
+        }
+        // 写在行尾的注释跟着那一行走
+        if due && (!comment || fresh) {
+            out.push('\n');
+            out.push_str(&"  ".repeat(depth));
+        } else if !out.is_empty() && !matches!(piece, "," | ":" | "}" | "]") {
+            out.push(' ');
+        }
+        out.push_str(piece);
+        empty = matches!(piece, "{" | "[");
+        if empty {
+            depth += 1;
+        }
+        due = empty || piece == "," || comment && (due || fresh || piece.starts_with("//"));
+        fresh = false;
+    }
+    Ok(out)
 }
 
 // ---- 断言 ----

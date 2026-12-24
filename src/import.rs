@@ -3,12 +3,17 @@
 use crate::model::{Auth, AuthKind, Endpoint, Pair, Protocol};
 use serde_json::Value;
 
+pub fn is_curl(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("curl ") || text.starts_with("curl.exe ")
+}
+
 pub fn parse(text: &str) -> Result<Vec<Endpoint>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("还没有要导入的内容".into());
     }
-    if text.starts_with("curl ") || text.starts_with("curl.exe ") {
+    if is_curl(text) {
         return curl(text).map(|e| vec![e]);
     }
     let doc: Value = match serde_json::from_str(text) {

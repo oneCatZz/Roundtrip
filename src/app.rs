@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings]);
+actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings, PasteCurl]);
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -144,7 +144,8 @@ pub struct Runner {
 
 pub struct EnvRow {
     pub name: String,
-    pub values: Vec<Entity<InputState>>,
+    /// 当前环境里的值。
+    pub value: Entity<InputState>,
     pub reveal: bool,
 }
 
@@ -177,8 +178,6 @@ pub struct Roundtrip {
     pub req_tab: ReqTab,
     /// 上次载入的协议；换了协议就回到第一个标签。
     loaded: Protocol,
-    /// 地址栏上一次的内容，用来分辨粘贴和手打。
-    last_url: String,
     pub tab_scroll: ScrollHandle,
 
     pub exchanges: HashMap<usize, Exchange>,
@@ -193,6 +192,7 @@ pub struct Roundtrip {
     pub runner: Runner,
     pub env_rows: Vec<EnvRow>,
     pub new_var: Entity<InputState>,
+    pub new_value: Entity<InputState>,
     pub prefs: Prefs,
 
     next: usize,
@@ -211,6 +211,7 @@ impl Roundtrip {
         let auth_name = cx.new(|cx| InputState::new(window, cx));
         let auth_secret = cx.new(|cx| InputState::new(window, cx).masked(true));
         let new_var = cx.new(|cx| InputState::new(window, cx).placeholder(t("变量名")));
+        let new_value = cx.new(|cx| InputState::new(window, cx).placeholder(t("值")));
         let editor = |language: &'static str, window: &mut Window, cx: &mut App| {
             cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).folding(true).indent_guides(false).soft_wrap(true))
         };
@@ -232,7 +233,7 @@ impl Roundtrip {
         let events = vec![
             cx.subscribe_in(&url, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.send(window, cx),
-                InputEvent::Change => this.url_changed(window, cx),
+                InputEvent::Change => this.touch(cx),
                 _ => {}
             }),
             cx.subscribe_in(&filter, window, |this, _, event, _, cx| {
@@ -240,7 +241,15 @@ impl Roundtrip {
                     this.refresh_tree(cx);
                 }
             }),
-            cx.subscribe_in(&new_var, window, |this, _, event, window, cx| {
+            cx.subscribe_in(&new_var, window, |this, state, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.add_var(window, cx),
+                InputEvent::Change => {
+                    let secret = model::is_secret(&state.read(cx).value());
+                    this.new_value.update(cx, |s, cx| s.set_masked(secret, window, cx));
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&new_value, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.add_var(window, cx);
                 }
@@ -258,6 +267,20 @@ impl Roundtrip {
                 async {}
             }),
         ];
+        // 焦点不在输入框里时按粘贴。刚打开时没有焦点，只有全局的动作收得到
+        let (view, handle) = (cx.weak_entity(), window.window_handle());
+        App::on_action(cx, move |_: &PasteCurl, cx| {
+            let view = view.clone();
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            view.update(cx, |this, cx| this.paste_curl(window, cx)).ok();
+                        }
+                    })
+                    .ok();
+            });
+        });
         let ws = Workspace::empty(&settings.workspace);
         // 提示要等窗口建好才能弹，所以载入集合放到下一轮
         cx.defer_in(window, |this, window, cx| this.enter_workspace(window, cx));
@@ -287,7 +310,6 @@ impl Roundtrip {
             source,
             req_tab: ReqTab::Params,
             loaded: Protocol::Http,
-            last_url: String::new(),
             tab_scroll: ScrollHandle::new(),
             exchanges: HashMap::new(),
             streams: HashMap::new(),
@@ -300,6 +322,7 @@ impl Roundtrip {
             runner: Runner::default(),
             env_rows: vec![],
             new_var,
+            new_value,
             prefs,
             next: 0,
             warned: false,
@@ -471,7 +494,6 @@ impl Roundtrip {
         self.method = endpoint.method.clone();
         self.auth = endpoint.auth.kind;
         self.reveal_auth = false;
-        self.last_url = endpoint.url.clone();
         self.url.update(cx, |s, cx| s.set_value(endpoint.url, window, cx));
         self.auth_name.update(cx, |s, cx| s.set_value(endpoint.auth.name, window, cx));
         self.auth_secret.update(cx, |s, cx| {
@@ -505,23 +527,27 @@ impl Roundtrip {
         self.source.update(cx, |s, cx| s.set_value(text, window, cx));
     }
 
-    /// 在地址栏粘贴 cURL 就整条导入；带查询参数的地址把参数拆进表格。
-    fn url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.url.read(cx).value().to_string();
-        // 上一刻还不是 curl 开头，说明是整条粘贴的；手打的命令不要打到一半就导入
-        let pasted = !std::mem::replace(&mut self.last_url, text.clone()).trim_start().starts_with("cur");
-        if pasted
-            && text.trim_start().starts_with("curl ")
-            && let Ok(list) = import::parse(&text)
-        {
-            // 地址栏里的命令不该留在原来的接口上
-            let old = self.endpoint().map(|e| e.url.clone()).unwrap_or_default();
-            self.url.update(cx, |s, cx| s.set_value(old, window, cx));
-            let count = self.add_all(list, window, cx);
-            window.push_notification(tf("已导入 {} 个接口", &[&count.to_string()]), cx);
-            return;
+    /// 是 cURL 命令就导入成新接口，不改动当前的接口；不是就返回 false。
+    pub fn import_curl(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !import::is_curl(text) {
+            return false;
         }
-        self.touch(cx);
+        match import::parse(text) {
+            Ok(list) => {
+                let count = self.add_all(list, window, cx);
+                window.push_notification(tf("已导入 {} 个接口", &[&count.to_string()]), cx);
+            }
+            Err(error) => window.push_notification((notification::NotificationType::Warning, tr(&error)), cx),
+        }
+        true
+    }
+
+    /// 导入剪贴板里的 cURL 命令。
+    pub fn paste_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        if !self.import_curl(&text, window, cx) {
+            window.push_notification((notification::NotificationType::Warning, t("剪贴板里不是 cURL 命令")), cx);
+        }
     }
 
     pub fn select(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -602,8 +628,17 @@ impl Roundtrip {
         self.ws.envs.get(self.env_index()).map(|e| e.vars.clone()).unwrap_or_default()
     }
 
+    pub fn set_env(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(env) = self.ws.envs.get(ix) else { return };
+        self.settings.env = env.name.clone();
+        self.load_env_rows(window, cx);
+        self.touch(cx);
+    }
+
+    /// 列出所有环境用到的变量名，值取当前环境的。
     pub fn load_env_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_events.clear();
+        let current = self.env_index();
         let mut names: Vec<String> = vec![];
         for env in &self.ws.envs {
             for name in env.vars.keys() {
@@ -615,22 +650,19 @@ impl Roundtrip {
         self.env_rows = names
             .into_iter()
             .map(|name| {
-                let values = (0..self.ws.envs.len()).map(|ix| {
-                    let value = self.ws.envs[ix].vars.get(&name).cloned().unwrap_or_default();
-                    let state = cx.new(|cx| InputState::new(window, cx).masked(model::is_secret(&name)).default_value(value));
-                    let key = name.clone();
-                    self.env_events.push(cx.subscribe(&state, move |this, state, event, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let value = state.read(cx).value().to_string();
-                            if let Some(env) = this.ws.envs.get_mut(ix) {
-                                env.vars.insert(key.clone(), value);
-                            }
-                            this.touch(cx);
+                let value = self.ws.envs.get(current).and_then(|e| e.vars.get(&name)).cloned().unwrap_or_default();
+                let state = cx.new(|cx| InputState::new(window, cx).masked(model::is_secret(&name)).default_value(value));
+                let key = name.clone();
+                self.env_events.push(cx.subscribe(&state, move |this, state, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let value = state.read(cx).value().to_string();
+                        if let Some(env) = this.ws.envs.get_mut(current) {
+                            env.vars.insert(key.clone(), value);
                         }
-                    }));
-                    state
-                });
-                EnvRow { values: values.collect(), name, reveal: false }
+                        this.touch(cx);
+                    }
+                }));
+                EnvRow { value: state, name, reveal: false }
             })
             .collect();
         cx.notify();
@@ -642,10 +674,23 @@ impl Roundtrip {
             window.push_notification((notification::NotificationType::Warning, t("变量名只能用字母、数字、点、_ 和 -")), cx);
             return;
         }
-        for env in &mut self.ws.envs {
-            env.vars.entry(name.clone()).or_default();
+        if self.env_rows.iter().any(|r| r.name == name) {
+            window.push_notification((notification::NotificationType::Warning, t("已经有同名的变量")), cx);
+            return;
         }
-        self.new_var.update(cx, |s, cx| s.set_value("", window, cx));
+        // 填的值只给当前环境，其他环境先留空
+        let (current, value) = (self.env_index(), self.new_value.read(cx).value().to_string());
+        for (ix, env) in self.ws.envs.iter_mut().enumerate() {
+            env.vars.insert(name.clone(), if ix == current { value.clone() } else { String::new() });
+        }
+        self.new_value.update(cx, |s, cx| {
+            s.set_masked(false, window, cx);
+            s.set_value("", window, cx);
+        });
+        self.new_var.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.load_env_rows(window, cx);
         self.touch(cx);
     }
@@ -692,7 +737,7 @@ impl Roundtrip {
         }
         let mut request = http::Request { method: endpoint.method.clone(), url: Self::resolved_url(endpoint, vars), headers, body: String::new() };
         match endpoint.protocol {
-            Protocol::Http => request.body = sub(&endpoint.body)?,
+            Protocol::Http => request.body = sub(model::without_comments(&endpoint.body).as_deref().unwrap_or(&endpoint.body))?,
             Protocol::Graphql => {
                 let variables = sub(&endpoint.variables)?;
                 let variables: serde_json::Value = if variables.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(&variables).map_err(|_| "GraphQL 变量不是有效的 JSON")? };

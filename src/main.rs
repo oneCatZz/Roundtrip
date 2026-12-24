@@ -49,6 +49,8 @@ fn main() {
         return;
     }
     gpui_kit::application().with_assets(AppAssets).run(move |cx| {
+        // 优先级相同时后注册的优先，所以要赶在组件库前面，输入框自己的粘贴才不会被抢走
+        cx.bind_keys([bind("v", app::PasteCurl)]);
         gpui_kit::init(cx);
         let mut settings = store::Settings::load();
         theme::normalize(&mut settings);
