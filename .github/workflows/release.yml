@@ -91,19 +91,34 @@ jobs:
           $bmp.Save("$PWD/shots/windows.png")
           Stop-Process $app
 
+      - name: 导入签名证书（macOS）
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: bash scripts/import-signing-certificate.sh
+
       - name: 编译并打包（macOS）
         if: runner.os == 'macOS'
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
+          # ad-hoc 签名每次都不一样，升级后系统会反复询问能否读取钥匙串里的密钥
+          if [[ -z "${MACOS_SIGNING_IDENTITY:-}" && "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::error::发布版缺少 macOS 签名证书"; exit 1
+          fi
           cargo build --release --locked --target ${{ matrix.target }}
           app=stage/Roundtrip.app/Contents
           mkdir -p $app/MacOS
           cp target/${{ matrix.target }}/release/roundtrip $app/MacOS/
           sed "s/__VERSION__/$VERSION/" assets/Info.plist > $app/Info.plist
-          codesign --force --sign - stage/Roundtrip.app
+          codesign --force --sign "${MACOS_SIGNING_IDENTITY:--}" stage/Roundtrip.app
           ln -s /Applications stage/Applications
           hdiutil create -volname Roundtrip -srcfolder stage -ov -format UDZO "dist/Roundtrip-$VERSION-${{ matrix.name }}.dmg"
+
+      - name: 删除签名钥匙串（macOS）
+        if: always() && env.MACOS_SIGNING_KEYCHAIN != ''
+        run: security delete-keychain "$MACOS_SIGNING_KEYCHAIN"
 
       - name: 启动检查（macOS）
         if: matrix.name == 'macos-arm64'

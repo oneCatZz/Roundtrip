@@ -4,7 +4,11 @@
 
 ## 下载
 
-在 Releases 页面下载：Windows 是 `setup.exe` 安装程序，会建好开始菜单和桌面快捷方式，不需要管理员权限；Mac 是 `.dmg`，M 系列芯片选 `arm64`，Intel 选 `x64`。安装包没有代码签名，系统第一次打开时会提示来源未知。
+在 Releases 页面下载：Windows 是 `setup.exe` 安装程序，会建好开始菜单和桌面快捷方式，不需要管理员权限；Mac 是 `.dmg`，M 系列芯片选 `arm64`，Intel 选 `x64`。安装包没有购买代码签名证书，系统第一次打开时会提示来源未知。
+
+Mac 版用固定的自签名证书签名，升级到新版本后，钥匙串里存的密钥仍然可以直接读取，不会再弹窗询问。
+
+维护者：证书以 `.p12` 的 base64 存放在仓库 Secrets `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD` 中，打包时由 `scripts/import-signing-certificate.sh` 导入临时钥匙串；没有这两个 Secret 时回退为 ad-hoc 签名，推送标签发布时则直接报错。
 
 ## 能做什么
 
