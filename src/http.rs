@@ -4,14 +4,18 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 20 * 1024 * 1024;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Request {
     pub method: String,
     pub url: String,
@@ -42,6 +46,10 @@ impl Response {
     pub fn total(&self) -> Duration {
         self.timing.iter().map(|(_, d)| *d).sum()
     }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find(&self.headers, name)
+    }
 }
 
 fn find<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -53,35 +61,29 @@ impl<T: Read + Write> Stream for T {}
 
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    #[allow(deprecated)] // 后量子算法要换成体积大得多的 aws-lc
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("内置 TLS 版本可用");
     Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
-pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Response, String> {
-    let (secure, host, port, path) = split_url(&request.url)?;
-    let mut timing = Vec::new();
-    let mut mark = Instant::now();
-    let mut lap = |phase| {
-        let now = Instant::now();
-        timing.push((phase, now - mark));
-        mark = now;
-    };
+struct Target {
+    secure: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
 
-    let addresses: Vec<_> =
-        (host.as_str(), port).to_socket_addrs().map_err(|_| format!("找不到主机 {host}"))?.collect();
+/// 建立连接；每完成一个阶段调用一次 `lap`。另外返回底层套接字，用来改超时。
+fn connect(url: &str, tls: Arc<rustls::ClientConfig>, lap: &mut dyn FnMut(Phase)) -> Result<(Box<dyn Stream>, TcpStream, Target), String> {
+    let (secure, host, port, path) = split_url(url)?;
+    let addresses: Vec<_> = (host.as_str(), port).to_socket_addrs().map_err(|_| format!("找不到主机 {host}"))?.collect();
     lap(Phase::Dns);
 
     let mut last = None;
     let socket = addresses
         .iter()
-        .find_map(|address| match TcpStream::connect_timeout(address, Duration::from_secs(10)) {
-            Ok(socket) => Some(socket),
-            Err(error) => {
-                last = Some(error);
-                None
-            }
-        })
+        .find_map(|address| TcpStream::connect_timeout(address, Duration::from_secs(10)).map_err(|e| last = Some(e)).ok())
         .ok_or_else(|| match last {
             Some(error) => format!("连不上 {host}:{port}（{}）", explain(&error)),
             None => format!("{host} 没有可用的地址"),
@@ -90,9 +92,10 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     socket.set_read_timeout(Some(TIMEOUT)).map_err(setup)?;
     socket.set_write_timeout(Some(TIMEOUT)).map_err(setup)?;
     socket.set_nodelay(true).map_err(setup)?;
+    let handle = socket.try_clone().map_err(setup)?;
     lap(Phase::Tcp);
 
-    let mut stream: Box<dyn Stream> = if secure {
+    let stream: Box<dyn Stream> = if secure {
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| format!("主机名无效：{host}"))?;
         let connection = rustls::ClientConnection::new(tls, name).map_err(|e| e.to_string())?;
         let mut stream = rustls::StreamOwned::new(connection, socket);
@@ -104,37 +107,26 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     } else {
         Box::new(socket)
     };
+    Ok((stream, handle, Target { secure, host, port, path }))
+}
 
-    stream.write_all(&encode(request, secure, &host, port, &path)?).map_err(|e| format!("发送失败：{}", explain(&e)))?;
-    stream.flush().map_err(|e| format!("发送失败：{}", explain(&e)))?;
+pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Response, String> {
+    let mut timing = Vec::new();
+    let mut mark = Instant::now();
+    let mut lap = |phase| {
+        let now = Instant::now();
+        timing.push((phase, now - mark));
+        mark = now;
+    };
+    let (mut stream, _, target) = connect(&request.url, tls, &mut lap)?;
+    let failed = |e: std::io::Error| format!("发送失败：{}", explain(&e));
+    stream.write_all(&encode(request, &target)?).map_err(failed)?;
+    stream.flush().map_err(failed)?;
     lap(Phase::Send);
 
-    // 先读完响应头，跳过 1xx
     let mut data = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
-    let mut first = true;
-    let (status, reason, headers) = loop {
-        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = parse_head(&String::from_utf8_lossy(&data[..end]))?;
-            data.drain(..end + 4);
-            if (100..200).contains(&head.0) {
-                continue;
-            }
-            break head;
-        }
-        if data.len() > 256 * 1024 {
-            return Err("响应头过大".into());
-        }
-        let n = stream.read(&mut chunk).map_err(|e| format!("读取响应失败：{}", explain(&e)))?;
-        if n == 0 {
-            return Err("服务端没有返回内容就断开了".into());
-        }
-        if first {
-            first = false;
-            lap(Phase::Wait);
-        }
-        data.extend_from_slice(&chunk[..n]);
-    };
+    let (status, reason, headers) = read_head(&mut *stream, &mut data, &mut || lap(Phase::Wait))?;
 
     let chunked = find(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let length = find(&headers, "content-length").and_then(|v| v.parse::<usize>().ok());
@@ -154,7 +146,7 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
             break data;
         }
         if data.len() > MAX_BODY {
-            return Err("响应超过 20 MB，样板没有读完".into());
+            return Err("响应超过 20 MB，已停止读取".into());
         }
         match stream.read(&mut chunk) {
             Ok(n) if n > 0 => data.extend_from_slice(&chunk[..n]),
@@ -169,6 +161,34 @@ pub fn send(request: &Request, tls: Arc<rustls::ClientConfig>) -> Result<Respons
     Ok(Response { status, reason, headers, body, timing })
 }
 
+/// 读完响应头，跳过 1xx；多读到的正文留在 `data` 里。
+fn read_head(stream: &mut dyn Stream, data: &mut Vec<u8>, first_byte: &mut dyn FnMut()) -> Result<Head, String> {
+    let mut chunk = [0u8; 16 * 1024];
+    let mut first = true;
+    loop {
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = parse_head(&String::from_utf8_lossy(&data[..end]))?;
+            data.drain(..end + 4);
+            if (100..200).contains(&head.0) {
+                continue;
+            }
+            return Ok(head);
+        }
+        if data.len() > 256 * 1024 {
+            return Err("响应头过大".into());
+        }
+        let n = stream.read(&mut chunk).map_err(|e| format!("读取响应失败：{}", explain(&e)))?;
+        if n == 0 {
+            return Err("服务端没有返回内容就断开了".into());
+        }
+        if first {
+            first = false;
+            first_byte();
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+}
+
 fn explain(error: &std::io::Error) -> String {
     match error.kind() {
         ErrorKind::ConnectionRefused => "对方拒绝连接".into(),
@@ -181,7 +201,9 @@ fn explain(error: &std::io::Error) -> String {
 fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
+    } else if let Some(rest) = url.strip_prefix("wss://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("ws://")) {
         (false, rest)
     } else {
         return Err("地址要以 http:// 或 https:// 开头".into());
@@ -211,9 +233,10 @@ fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
     Ok((secure, host.to_string(), port, path))
 }
 
-fn encode(r: &Request, secure: bool, host: &str, port: u16, path: &str) -> Result<Vec<u8>, String> {
+fn encode(r: &Request, target: &Target) -> Result<Vec<u8>, String> {
+    let Target { secure, host, port, path } = target;
     let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
-    let host = if port == if secure { 443 } else { 80 } { host } else { format!("{host}:{port}") };
+    let host = if *port == if *secure { 443 } else { 80 } { host } else { format!("{host}:{port}") };
     let mut head = format!("{} {path} HTTP/1.1\r\n", r.method);
     let mut put = |k: &str, v: &str| {
         // 防止换行混进请求头
@@ -274,6 +297,201 @@ fn decode_chunks(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+// ---- 长连接：WebSocket 和 SSE ----
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Open,
+    /// SSE 的事件名，WebSocket 为空；以及内容。
+    In(String, String),
+    Out(String),
+    /// 断开原因，正常断开为空。
+    Closed(String),
+}
+
+/// 丢掉它就会断开。
+pub struct Live {
+    stop: Arc<AtomicBool>,
+    outbox: mpsc::Sender<String>,
+}
+
+impl Live {
+    pub fn send(&self, text: String) {
+        self.outbox.send(text).ok();
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+const POLL: Duration = Duration::from_millis(60);
+
+/// 在单独的线程里保持连接，事件通过 `emit` 送出；`emit` 返回 false 表示没人要听了。
+pub fn live(request: Request, websocket: bool, tls: Arc<rustls::ClientConfig>, mut emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (outbox, inbox) = mpsc::channel();
+    let flag = stop.clone();
+    std::thread::spawn(move || {
+        let result = if websocket { run_ws(&request, tls, &flag, &inbox, &mut emit) } else { run_sse(&request, tls, &flag, &mut emit) };
+        emit(Event::Closed(result.err().unwrap_or_default()));
+    });
+    Live { stop, outbox }
+}
+
+fn idle(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
+}
+
+fn run_ws(request: &Request, tls: Arc<rustls::ClientConfig>, stop: &AtomicBool, inbox: &mpsc::Receiver<String>, emit: &mut dyn FnMut(Event) -> bool) -> Result<(), String> {
+    use tungstenite::{
+        Error, HandshakeError, Message,
+        client::IntoClientRequest,
+        http::{HeaderName, HeaderValue, Uri},
+    };
+    let (stream, socket, target) = connect(&request.url, tls, &mut |_| {})?;
+    let scheme = if target.secure { "wss" } else { "ws" };
+    let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host };
+    let uri: Uri = format!("{scheme}://{host}:{}{}", target.port, target.path).parse().map_err(|_| "地址无效")?;
+    let mut handshake = uri.into_client_request().map_err(|e| e.to_string())?;
+    for (k, v) in &request.headers {
+        let bad = || format!("请求头 {k} 无效");
+        handshake.headers_mut().insert(HeaderName::from_bytes(k.as_bytes()).map_err(|_| bad())?, HeaderValue::from_str(v).map_err(|_| bad())?);
+    }
+    let (mut ws, _) = tungstenite::client(handshake, stream).map_err(|e| match e {
+        HandshakeError::Failure(Error::Http(r)) => format!("服务端拒绝了连接：{}", r.status()),
+        HandshakeError::Failure(e) => format!("WebSocket 握手失败：{e}"),
+        HandshakeError::Interrupted(_) => "WebSocket 握手超时".into(),
+    })?;
+    socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+    if !emit(Event::Open) {
+        return Ok(());
+    }
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            ws.close(None).ok();
+            ws.flush().ok();
+            return Ok(());
+        }
+        while let Ok(text) = inbox.try_recv() {
+            ws.send(Message::text(text.clone())).map_err(|e| format!("发送失败：{e}"))?;
+            emit(Event::Out(text));
+        }
+        let keep = match ws.read() {
+            Ok(Message::Text(text)) => emit(Event::In(String::new(), text.to_string())),
+            Ok(Message::Binary(data)) => emit(Event::In("binary".into(), format!("{} B", data.len()))),
+            Ok(_) => true,
+            Err(Error::Io(e)) if idle(&e) => true,
+            Err(Error::ConnectionClosed | Error::AlreadyClosed) => return Ok(()),
+            Err(e) => return Err(format!("连接中断：{e}")),
+        };
+        if !keep {
+            return Ok(());
+        }
+    }
+}
+
+fn run_sse(request: &Request, tls: Arc<rustls::ClientConfig>, stop: &AtomicBool, emit: &mut dyn FnMut(Event) -> bool) -> Result<(), String> {
+    let mut request = request.clone();
+    if find(&request.headers, "Accept").is_none() {
+        request.headers.push(("Accept".into(), "text/event-stream".into()));
+    }
+    let (mut stream, socket, target) = connect(&request.url, tls, &mut |_| {})?;
+    stream.write_all(&encode(&request, &target)?).map_err(|e| format!("发送失败：{}", explain(&e)))?;
+    stream.flush().map_err(|e| format!("发送失败：{}", explain(&e)))?;
+    let mut raw = Vec::new();
+    let (status, reason, headers) = read_head(&mut *stream, &mut raw, &mut || {})?;
+    if status != 200 {
+        return Err(format!("服务端拒绝了连接：{status} {reason}"));
+    }
+    if !find(&headers, "content-type").is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream")) {
+        return Err("这个接口返回的不是事件流".into());
+    }
+    let chunked = find(&headers, "transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+    emit(Event::Open);
+    let mut events = Events::default();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let ended = if chunked { drain_chunks(&mut raw, &mut events.buffer)? } else { events.buffer.append(&mut raw); false };
+        while let Some((name, data)) = events.next() {
+            if !emit(Event::In(name, data)) {
+                return Ok(());
+            }
+        }
+        if raw.len() + events.buffer.len() > MAX_BODY {
+            return Err("单个事件超过 20 MB，已断开".into());
+        }
+        if ended || stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if idle(&e) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(format!("连接中断：{}", explain(&e))),
+        }
+    }
+}
+
+/// 把已经收全的分块移到 `out`；遇到结尾块返回 true。
+fn drain_chunks(raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, String> {
+    let mut at = 0;
+    let mut ended = false;
+    while let Some(end) = raw[at..].windows(2).position(|w| w == b"\r\n") {
+        let size = std::str::from_utf8(&raw[at..at + end]).ok().and_then(|s| usize::from_str_radix(s.split(';').next()?.trim(), 16).ok());
+        let size = size.filter(|s| *s <= MAX_BODY).ok_or("分块长度无效")?;
+        let start = at + end + 2;
+        if size == 0 {
+            ended = true;
+            break;
+        }
+        if raw.len() < start + size + 2 {
+            break;
+        }
+        out.extend_from_slice(&raw[start..start + size]);
+        at = start + size + 2;
+    }
+    raw.drain(..at);
+    Ok(ended)
+}
+
+#[derive(Default)]
+struct Events {
+    buffer: Vec<u8>,
+    name: String,
+    data: Vec<String>,
+}
+
+impl Events {
+    fn next(&mut self) -> Option<(String, String)> {
+        while let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                let name = std::mem::take(&mut self.name);
+                let data = std::mem::take(&mut self.data);
+                if !data.is_empty() {
+                    return Some((name, data.join("\n")));
+                }
+                continue;
+            }
+            let (field, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => self.name = value.into(),
+                "data" => self.data.push(value.into()),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,14 +524,62 @@ mod tests {
     #[test]
     fn demo_server() {
         let base = crate::demo::start();
-        let r = send(&get(format!("{base}/orders?status=brewing&limit=1")), tls_config()).unwrap();
+        let auth = vec![("Authorization".to_string(), "Bearer demo".to_string())];
+        let list = |headers| send(&Request { headers, ..get(format!("{base}/orders?status=brewing&limit=1")) }, tls_config()).unwrap();
+        assert_eq!(list(vec![]).status, 401);
+        let r = list(auth.clone());
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!((r.status, v["total"].as_u64(), v["data"].as_array().unwrap().len()), (200, Some(2), 1));
-        let order = |body: &str| send(&Request { method: "POST".into(), url: format!("{base}/orders"), body: body.into(), ..Default::default() }, tls_config()).unwrap().status;
+        let order = |body: &str| send(&Request { method: "POST".into(), url: format!("{base}/orders"), body: body.into(), headers: auth.clone() }, tls_config()).unwrap().status;
         assert_eq!((order(r#"{"items":[{"menuId":1,"qty":2}]}"#), order(r#"{"items":[]}"#), order("{")), (201, 422, 400));
-        let del = Request { method: "DELETE".into(), url: format!("{base}/orders/ord_1040"), ..Default::default() };
+        let del = Request { method: "DELETE".into(), url: format!("{base}/orders/ord_1040"), headers: auth.clone(), ..Default::default() };
         assert_eq!(send(&del, tls_config()).unwrap().status, 204);
         assert!(send(&get("http://127.0.0.1:1/".into()), tls_config()).is_err());
+    }
+
+    fn listen(path: &str, websocket: bool, act: impl Fn(&Live, &Event) + Send + 'static) -> Vec<Event> {
+        let base = crate::demo::start();
+        let (tx, rx) = mpsc::channel();
+        let live = live(get(format!("{base}{path}")), websocket, tls_config(), move |e| tx.send(e).is_ok());
+        let mut out = vec![];
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(8)) {
+            act(&live, &event);
+            let closed = matches!(event, Event::Closed(_));
+            out.push(event);
+            if closed || out.len() >= 4 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn websocket() {
+        let events = listen("/orders/live", true, |live, e| {
+            if *e == Event::Open {
+                live.send("{\"type\":\"ping\"}".into());
+            }
+        });
+        assert_eq!(events[0], Event::Open);
+        assert!(events.contains(&Event::Out("{\"type\":\"ping\"}".into())), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, Event::In(_, t) if t.contains("pong"))), "{events:?}");
+        assert!(matches!(&listen("/menu", true, |_, _| {})[0], Event::Closed(why) if why.contains("200")));
+    }
+
+    #[test]
+    fn server_sent_events() {
+        let events = listen("/kitchen/events", false, |_, _| {});
+        assert!(events[0] == Event::Open && matches!(&events[1], Event::In(name, data) if name == "grind" && data.contains("ord_1042")), "{events:?}");
+        assert!(matches!(&listen("/menu", false, |_, _| {})[0], Event::Closed(why) if why.contains("事件流")));
+    }
+
+    #[test]
+    fn event_parsing() {
+        let mut e = Events { buffer: b": hi\r\ndata: a\r\ndata:b\r\n\r\nevent: x\n\ndata: c\n".to_vec(), ..Default::default() };
+        assert_eq!(e.next(), Some((String::new(), "a\nb".into())));
+        assert_eq!(e.next(), None);
+        let (mut raw, mut out) = (b"3\r\nabc\r\n2\r\nd".to_vec(), vec![]);
+        assert!(!drain_chunks(&mut raw, &mut out).unwrap() && out == b"abc" && raw == b"2\r\nd");
     }
 
     /// 用自签名证书在本机跑一次完整的 TLS 请求；没有 openssl 时跳过。
@@ -334,6 +600,7 @@ mod tests {
         let url = format!("https://localhost:{port}/");
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_file(&cert).unwrap()).unwrap();
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let trusted = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
         let good = send(&get(url.clone()), Arc::new(trusted));

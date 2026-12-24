@@ -1,4 +1,4 @@
-//! 内置的示例服务，只监听本机，让样板打开就有真实接口可以请求。
+//! 内置的示例服务，只监听本机，让第一次打开就有真实接口可以请求。
 
 use serde_json::{Value, json};
 use std::{
@@ -23,14 +23,14 @@ pub fn start() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-fn handle(mut stream: TcpStream) -> Option<()> {
+fn handle(stream: TcpStream) -> Option<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut reader = BufReader::new(stream.try_clone().ok()?).take(1024 * 1024);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next()?.to_string(), parts.next()?.to_string());
-    let mut length = 0;
+    let (mut length, mut authorized, mut ws_key) = (0, false, None);
     loop {
         line.clear();
         reader.read_line(&mut line).ok()?;
@@ -38,29 +38,104 @@ fn handle(mut stream: TcpStream) -> Option<()> {
         if k.eq_ignore_ascii_case("content-length") {
             length = v.trim().parse::<usize>().ok()?.min(1024 * 1024);
         }
+        if k.eq_ignore_ascii_case("authorization") {
+            authorized = v.trim().split_once(' ').is_some_and(|(_, token)| !token.is_empty());
+        }
+        if k.eq_ignore_ascii_case("sec-websocket-key") {
+            ws_key = Some(v.trim().to_string());
+        }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
 
-    thread::sleep(Duration::from_millis(90)); // 模拟后端处理
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let (status, reply) = route(&method, path, query, &body);
+    match (path, ws_key) {
+        ("/orders/live", Some(key)) => return order_feed(stream, &key),
+        ("/kitchen/events", _) => return kitchen(stream),
+        _ => {}
+    }
+    thread::sleep(Duration::from_millis(90)); // 模拟后端处理
+    if path.starts_with("/orders") && !authorized {
+        return reply(stream, 401, "application/json; charset=utf-8", "", error_body("unauthorized", "缺少访问令牌，请在“鉴权”里设置").as_bytes());
+    }
+    if (method.as_str(), path) == ("GET", "/menu/1/photo") {
+        return reply(stream, 200, "image/svg+xml", "Content-Disposition: inline; filename=\"latte.svg\"\r\n", PHOTO.as_bytes());
+    }
+    if (method.as_str(), path) == ("GET", "/orders/export") {
+        return reply(stream, 200, "text/csv; charset=utf-8", "Content-Disposition: attachment; filename=\"orders.csv\"\r\n", export(query).as_bytes());
+    }
+    let (status, value) = route(&method, path, query, &body);
+    let text = if value.is_null() { String::new() } else { value.to_string() };
+    reply(stream, status, "application/json; charset=utf-8", "", text.as_bytes())
+}
+
+fn error_body(code: &str, message: &str) -> String {
+    json!({"error": {"code": code, "message": message}}).to_string()
+}
+
+const PHOTO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 320 240"><rect width="320" height="240" fill="#e9dfd0"/><circle cx="155" cy="120" r="98" fill="#fffaf2"/><rect x="208" y="106" width="66" height="28" rx="14" fill="#ffffff"/><circle cx="155" cy="120" r="72" fill="#ffffff"/><circle cx="155" cy="120" r="62" fill="#a8693a"/><path d="M155 164C126 142 112 125 118 106c6-17 28-17 37 0 9-17 31-17 37 0 6 19-8 36-37 58z" fill="#f6e6cf"/></svg>"##;
+
+fn export(query: &str) -> String {
+    let status = query.split('&').find_map(|p| p.strip_prefix("status="));
+    let mut out = "订单号,状态,桌号,商品,合计,创建时间\n".to_string();
+    for o in orders().iter().filter(|o| status.is_none_or(|s| o["status"] == s)) {
+        let items: Vec<_> = o["items"].as_array().into_iter().flatten().filter_map(|i| Some(format!("{} x{}", MENU.iter().find(|m| i["menuId"] == m.0)?.1, i["qty"]))).collect();
+        out += &format!("{},{},{},\"{}\",{},{}\n", o["id"].as_str().unwrap_or_default(), o["status"].as_str().unwrap_or_default(), o["table"], items.join(", "), o["total"], o["createdAt"].as_str().unwrap_or_default());
+    }
+    out
+}
+
+fn order_feed(mut stream: TcpStream, key: &str) -> Option<()> {
+    use tungstenite::{Error, Message, WebSocket, handshake::derive_accept_key, protocol::Role};
+    write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", derive_accept_key(key.as_bytes())).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
+    let feed = [r#"{"type":"order.created","id":"ord_1044","table":5}"#, r#"{"type":"order.updated","id":"ord_1041","status":"done"}"#];
+    let mut n = 0;
+    loop {
+        let message = match ws.read() {
+            Ok(Message::Text(text)) => json!({"type": "pong", "echo": serde_json::from_str(&text).unwrap_or(Value::String(text.to_string()))}).to_string(),
+            Ok(_) => continue,
+            Err(Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                n += 1;
+                feed[n % 2].into()
+            }
+            Err(_) => return None,
+        };
+        ws.send(Message::text(message)).ok()?;
+    }
+}
+
+fn kitchen(mut stream: TcpStream) -> Option<()> {
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").ok()?;
+    let steps = [("grind", "ord_1042"), ("pour", "ord_1042"), ("ready", "ord_1041")];
+    for n in 0.. {
+        let (step, order) = steps[n % 3];
+        let event = format!("event: {step}\ndata: {}\n\n", json!({"order": order, "station": n % 2 + 1}));
+        write!(stream, "{:x}\r\n{event}\r\n", event.len()).ok()?;
+        stream.flush().ok()?;
+        thread::sleep(Duration::from_millis(1300));
+    }
+    None
+}
+
+fn reply(mut stream: TcpStream, status: u16, kind: &str, extra: &str, body: &[u8]) -> Option<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         _ => "Unprocessable Entity",
     };
-    let text = if reply.is_null() { String::new() } else { reply.to_string() };
-    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nServer: roundtrip-demo\r\nConnection: close\r\n").ok()?;
+    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\n{extra}Server: roundtrip-demo\r\nConnection: close\r\n").ok()?;
     if status != 204 {
-        write!(stream, "Content-Length: {}\r\n", text.len()).ok()?;
+        write!(stream, "Content-Length: {}\r\n", body.len()).ok()?;
     }
     write!(stream, "\r\n").ok()?;
-    let (a, b) = text.as_bytes().split_at(text.len() / 2);
+    let (a, b) = body.split_at(body.len() / 2);
     stream.write_all(a).ok()?;
     stream.flush().ok()?;
     thread::sleep(Duration::from_millis(12));
@@ -82,6 +157,18 @@ fn route(method: &str, path: &str, query: &str, body: &[u8]) -> (u16, Value) {
         ("GET", "/menu") => {
             let rows = MENU.iter().filter(|m| param("category").is_none_or(|c| c == m.2));
             (200, json!({"data": rows.map(|m| json!({"id": m.0, "name": m.1, "category": m.2, "price": m.3})).collect::<Vec<_>>()}))
+        }
+        ("POST", "/auth/token") => (200, json!({"access_token": "sample_access_token", "token_type": "Bearer", "expires_in": 3600})),
+        ("POST", "/graphql") => {
+            let Ok(input) = serde_json::from_slice::<Value>(body) else { return error(400, "bad_json", "请求体不是有效的 JSON") };
+            let query = input["query"].as_str().unwrap_or_default();
+            let mut shop = serde_json::Map::new();
+            for (name, value) in [("name", json!("街角咖啡")), ("openOrders", json!(2)), ("revenue", json!(154)), ("day", input["variables"]["day"].clone())] {
+                if query.split_once('{').is_some_and(|(_, q)| q.split(|c: char| !c.is_alphanumeric()).any(|w| w == name)) {
+                    shop.insert(name.into(), value);
+                }
+            }
+            (200, json!({"data": {"shop": shop}}))
         }
         ("GET", "/orders") => {
             let mut rows = orders();

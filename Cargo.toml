@@ -1,14 +1,27 @@
 [package]
 name = "roundtrip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "用 GPUI Kit 写的本地 API 客户端"
 
 [dependencies]
 gpui-kit = { version = "=1.1.0", features = ["tree-sitter"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+toml = "1.2"
+dirs = "6"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+tungstenite = "0.30"
+futures-channel = "0.3"
+futures-util = "0.3"
+
+# Linux 上没有系统钥匙串可用时，密钥只留在内存里
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+keyring = "4.2"
 
 [features]
 # 只用于自动截图和点击检查，发布时不要打开
@@ -17,7 +30,10 @@ driver = ["gpui-kit/driver"]
 [profile.dev]
 debug = 0
 
+# 体积优先：界面库本身很大，这几项能去掉将近一半
 [profile.release]
-lto = "thin"
-codegen-units = 4
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true

@@ -5,6 +5,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      test:
+        description: 同时运行测试
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -12,12 +17,14 @@ permissions:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
+  # 界面代码的类型嵌套很深，编译器默认的栈不够用
+  RUST_MIN_STACK: 67108864
 
 jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +52,11 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           mkdir -p dist
+
+      # 在 Windows 上测：文件名规则和系统钥匙串都和开发机不同
+      - name: 测试（Windows）
+        if: runner.os == 'Windows' && inputs.test
+        run: cargo test --locked
 
       # 静态链接运行库，目标电脑不用另装 VC++ 运行时
       - name: 编译（Windows）

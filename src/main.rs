@@ -1,32 +1,65 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 mod app;
 mod demo;
 mod http;
+mod i18n;
+mod import;
+mod model;
+mod pages;
+mod request;
+mod response;
+mod secrets;
+mod settings;
+mod shell;
+mod store;
+mod theme;
 
-use app::{Roundtrip, SendRequest};
-use gpui_kit::{
-    component::{TitleBar, theme::Theme, theme::ThemeRegistry},
-    *,
-};
+use app::Roundtrip;
+use gpui_kit::{component::TitleBar, *};
 
 actions!([Quit]);
 
-fn main() {
-    let base = demo::start();
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
-        gpui_kit::init(cx);
-        ThemeRegistry::global_mut(cx)
-            .load_themes_from_str(include_str!("../themes/roundtrip.json"))
-            .expect("内置主题无效");
-        app::apply_scheme("石墨", cx);
-        Theme::sync_system_appearance(None, cx);
+// 组件自带的图标以外，这里用到的几个
+gpui_kit::assets::icon_assets!(ExtraIcons, [ArrowRightLeft, CheckCheck, Braces, RotateCcwClock, Import, Languages, Pencil, Download, PanelLeft, Search, Plus, Settings2, Play, Palette]);
 
-        #[cfg(target_os = "macos")]
-        let (send, quit) = ("cmd-enter", "cmd-q");
-        #[cfg(not(target_os = "macos"))]
-        let (send, quit) = ("ctrl-enter", "ctrl-q");
-        cx.bind_keys([KeyBinding::new(send, SendRequest, None), KeyBinding::new(quit, Quit, None)]);
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
+fn main() {
+    let demo = demo::start();
+    gpui_kit::application().with_assets(AppAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let settings = store::Settings::load();
+        i18n::set(settings.lang);
+        let fonts = cx.text_system().all_font_names();
+        theme::apply(&settings, &fonts, cx);
+
+        fn bind(key: &str, action: impl Action) -> KeyBinding {
+            let key = format!("{}-{key}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" });
+            KeyBinding::new(&*key.leak(), action, None)
+        }
+        cx.bind_keys([
+            bind("enter", app::SendRequest),
+            bind("k", app::OpenPalette),
+            bind("n", app::NewRequest),
+            bind("w", app::CloseTab),
+            bind(",", app::OpenSettings),
+            bind("q", Quit),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -42,7 +75,7 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Roundtrip");
-            cx.new(|cx| Roundtrip::new(base, window, cx))
+            cx.new(|cx| Roundtrip::new(demo, settings, fonts, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

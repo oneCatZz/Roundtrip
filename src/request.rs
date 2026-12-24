@@ -1,0 +1,422 @@
+//! 请求页：地址栏、往返条和左侧的请求面板。
+
+use crate::{
+    app::*,
+    http::Phase,
+    i18n::{t, tf},
+    import,
+    model::{Assert, AuthKind, Op, Pair, Protocol},
+    shell::{badge, badge_color, header, millis, panel, picker, status_color},
+};
+use gpui_kit::{
+    base::{ResizeHandleRenderer, h_resizable},
+    component::{
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        input::{Editor, Input},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        resizable::resizable_panel,
+        tab::TabBar,
+        *,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use std::{rc::Rc, time::Duration};
+
+/// 每种协议用得到的标签。
+pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
+    use ReqTab::*;
+    match protocol {
+        Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Source],
+        Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Source],
+        Protocol::Ws => &[Body, Params, Headers, Auth, Source],
+        Protocol::Sse => &[Params, Headers, Auth, Source],
+    }
+}
+
+impl Roundtrip {
+    pub fn request_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let split = |e: Div| e.size_full();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .p_2()
+            .pt(px(1.))
+            .when(self.settings.sidebar, |e| e.pl_0())
+            .child(self.address(cx))
+            .child(self.preview(cx))
+            .children(self.trip(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("exchange")
+                        .with_handle_appearance(grip())
+                        .child(resizable_panel().size_range(px(280.)..px(4000.)).child(split(div()).pr_1().child(self.request_panel(cx))))
+                        .child(resizable_panel().size_range(px(280.)..px(4000.)).child(split(div()).pl_1().child(self.response_panel(cx)))),
+                ),
+            )
+    }
+
+    fn address(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.current.unwrap_or_default();
+        let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
+        let mono = cx.theme().mono_font_family.clone();
+        let sending = matches!(self.exchanges.get(&id), Some(Exchange::Sending { .. }));
+        let live = self.streams.get(&id).is_some_and(|s| s.live.is_some());
+        let label = match (protocol.is_live(), live, sending) {
+            (true, true, _) => t("断开"),
+            (true, false, _) => t("连接"),
+            (_, _, true) => t("取消"),
+            _ => t("发送"),
+        };
+        let method = if protocol == Protocol::Http {
+            let at = METHODS.iter().position(|m| *m == self.method).unwrap_or(0);
+            let button = picker("method", None, Some(badge_color(&self.method, cx)), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
+                this.method = METHODS[ix].into();
+                this.touch(cx);
+            });
+            let button = button.into_any_element();
+            div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(button)
+        } else {
+            div().px_3().child(badge(self.endpoint().map_or("", |e| e.badge()), cx))
+        };
+        let view = cx.entity();
+        let more = Button::new("more").ghost().small().icon(IconName::Ellipsis).tooltip(t("更多操作")).dropdown_menu(move |menu, _, _| {
+            type Act = fn(&mut Roundtrip, usize, &mut Window, &mut Context<Roundtrip>);
+            let item = |label: &'static str, act: Act| {
+                let view = view.clone();
+                PopupMenuItem::new(t(label)).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, id, window, cx)))
+            };
+            menu.item(item("重命名或移动", |this, id, window, cx| this.edit_dialog(Some(id), window, cx)))
+                .item(item("复制一份", |this, id, window, cx| this.duplicate(id, window, cx)))
+                .item(item("复制 cURL", |this, _, window, cx| this.copy_curl(window, cx)))
+                .item(item("在文件夹中显示", |this, id, _, cx| {
+                    this.flush(cx);
+                    let path = this.ws.path_of(id).split('/').fold(this.ws.root.join("collections"), |p, part| p.join(part));
+                    cx.reveal_path(&path);
+                }))
+                .separator()
+                .item(item("删除", |this, id, window, cx| this.delete_dialog(id, window, cx)).danger())
+        });
+        panel(cx)
+            .flex()
+            .items_center()
+            .h(px(46.))
+            .flex_shrink_0()
+            .px(px(6.))
+            .gap_1()
+            .child(method)
+            .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址"))))
+            .child(more)
+            .child(
+                Button::new("send")
+                    .map(|b| if sending || live { b.outline() } else { b.primary() })
+                    .label(label)
+                    .min_w(px(76.))
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+            )
+    }
+
+    /// 替换变量后的真实地址，没有值的变量标红。
+    fn preview(&self, cx: &App) -> impl IntoElement {
+        let text = |s: &Entity<input::InputState>| s.read(cx).value().to_string();
+        let draft = crate::model::Endpoint {
+            url: text(&self.url),
+            params: self.params.iter().map(|r| Pair { on: r.on, name: text(&r.name), value: text(&r.value) }).collect(),
+            ..Default::default()
+        };
+        let url = Self::resolved_url(&draft, &self.vars());
+        let undefined = HighlightStyle { color: Some(cx.theme().red), ..Default::default() };
+        let mut marks = vec![];
+        let mut from = 0;
+        while let Some(start) = url[from..].find("{{").map(|i| i + from) {
+            let Some(end) = url[start..].find("}}").map(|i| i + start + 2) else { break };
+            marks.push((start..end, undefined));
+            from = end;
+        }
+        div()
+            .px_3()
+            .py_2()
+            .text_size(px(self.settings.ui.size - 1.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(StyledText::new(url).with_highlights(marks))
+    }
+
+    pub fn copy_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store(cx);
+        let Some(endpoint) = self.endpoint() else { return };
+        match Self::build(endpoint, &self.vars()) {
+            Ok(request) => self.copy(import::to_curl(&request), "已复制，变量已替换成当前环境的值", window, cx),
+            Err(message) => window.push_notification((notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
+        }
+    }
+
+    /// 往返条：平时不占位置，发送后才出现。
+    fn trip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let strip = |color: Hsla| div().h(px(5.)).rounded_full().bg(color);
+        let row = h_flex().h(px(34.)).px_3().mb_2().flex_shrink_0().text_size(px(self.settings.ui.size - 1.)).text_color(theme.muted_foreground);
+        let content = match self.exchanges.get(&self.current?)? {
+            Exchange::Failed(_) => return None,
+            Exchange::Sending { .. } => row.child(
+                strip(theme.sidebar_accent).w_full().relative().overflow_hidden().child(
+                    strip(theme.link).absolute().top_0().w(relative(0.18)).with_animation(
+                        "travel",
+                        Animation::new(Duration::from_millis(1800)).repeat(),
+                        // 去程和回程
+                        |bar, t| bar.left(relative(0.82 * ease_in_out(if t < 0.5 { t * 2. } else { 2. - t * 2. }))),
+                    ),
+                ),
+            ),
+            Exchange::Done(Outcome { response, .. }) => {
+                let total = response.total().as_secs_f32().max(1e-6);
+                // 极短的阶段也留出一点宽度，再整体归一
+                let weights: Vec<f32> = response.timing.iter().map(|(_, d)| (d.as_secs_f32() / total).max(0.025)).collect();
+                let sum: f32 = weights.iter().sum();
+                let segments = response.timing.iter().zip(&weights).map(|((phase, d), w)| {
+                    let share = w / sum;
+                    v_flex()
+                        .w(relative(share))
+                        .gap_1()
+                        .child(div().h(px(16.)).whitespace_nowrap().overflow_hidden().when(share > 0.08, |e| e.child(format!("{} {}", phase_name(*phase), millis(*d)))))
+                        .child(strip(phase_color(*phase, response.status, cx)))
+                });
+                row.gap_4()
+                    .child(h_flex().flex_1().min_w_0().gap(px(3.)).children(segments))
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(format!("{} ms", millis(response.total()))))
+            }
+        };
+        Some(content.with_animation("appear", Animation::new(Duration::from_millis(180)), |e, t| e.opacity(t)).into_any_element())
+    }
+
+    fn request_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
+        let list = tabs(protocol);
+        let count = |rows: &[Row]| rows.iter().filter(|r| r.on && !r.name.read(cx).value().is_empty()).count();
+        let labels = list.iter().map(|tab| {
+            let (name, n) = match tab {
+                ReqTab::Params => (t("参数"), count(&self.params)),
+                ReqTab::Body => (
+                    match protocol {
+                        Protocol::Graphql => t("查询"),
+                        Protocol::Ws => t("消息"),
+                        _ => t("请求体"),
+                    },
+                    0,
+                ),
+                ReqTab::Variables => (t("变量"), 0),
+                ReqTab::Headers => (t("请求头"), count(&self.headers)),
+                ReqTab::Auth => (t("鉴权"), 0),
+                ReqTab::Asserts => (t("断言"), self.asserts.len()),
+                ReqTab::Source => (t("源文件"), 0),
+            };
+            if n > 0 { format!("{name} {n}").into() } else { name }
+        });
+        let bar = TabBar::new("request-tabs").segmented().small().selected_index(list.iter().position(|t| *t == self.req_tab).unwrap_or(0)).children(labels.collect::<Vec<SharedString>>()).on_click(cx.listener(
+            move |this, ix: &usize, window, cx| {
+                this.req_tab = list[*ix];
+                if this.req_tab == ReqTab::Source {
+                    this.show_source(window, cx);
+                }
+                cx.notify();
+            },
+        ));
+        let editor = |state, label: SharedString| Editor::new(state).font(self.code_font(cx)).appearance(false).h_full().aria_label(label);
+        let content = match self.req_tab {
+            ReqTab::Params => self.table(Rows::Params, cx).into_any_element(),
+            ReqTab::Headers => self.table(Rows::Headers, cx).into_any_element(),
+            ReqTab::Asserts => self.assert_table(cx).into_any_element(),
+            ReqTab::Auth => self.auth_form(cx).into_any_element(),
+            ReqTab::Variables => editor(&self.variables, t("变量")).into_any_element(),
+            ReqTab::Body if protocol == Protocol::Ws => {
+                let connected = self.current.and_then(|id| self.streams.get(&id)).is_some_and(|s| s.connected);
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(editor(&self.body, t("消息"))))
+                    .child(h_flex().p_2().border_t_1().border_color(cx.theme().border).child(Button::new("send-message").outline().small().label(t("发送消息")).disabled(!connected).on_click(cx.listener(|this, _, window, cx| this.send_message(window, cx)))))
+                    .into_any_element()
+            }
+            ReqTab::Body => editor(&self.body, t("请求体")).into_any_element(),
+            ReqTab::Source => v_flex()
+                .size_full()
+                .child(
+                    h_flex()
+                        .pl_3()
+                        .pr_2()
+                        .pt_2()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(self.current.map(|id| format!("collections/{}", self.ws.path_of(id))).unwrap_or_default()))
+                        .child(Button::new("copy-source").ghost().small().label(t("复制")).on_click(cx.listener(|this, _, window, cx| {
+                            let text = this.source.read(cx).value().to_string();
+                            this.copy(text, "已复制", window, cx);
+                        }))),
+                )
+                .child(div().flex_1().min_h_0().child(editor(&self.source, t("源文件")).readonly(true)))
+                .into_any_element(),
+        };
+        panel(cx).size_full().flex().flex_col().child(header(cx).child(bar)).child(div().flex_1().min_h_0().child(content))
+    }
+
+    pub fn code_font(&self, cx: &App) -> Font {
+        Font { family: cx.theme().mono_font_family.clone(), ..crate::theme::font(&self.settings.code, true, self.settings.ligatures, &self.fonts) }
+    }
+
+    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vars = self.vars();
+        let text = self.body.read(cx).value().to_string();
+        if let Some(name) = crate::model::missing(&text, &vars) {
+            return window.push_notification((notification::NotificationType::Warning, tf("变量 {} 在当前环境里没有值", &[&format!("{{{{{name}}}}}")])), cx);
+        }
+        if let Some(live) = self.current.and_then(|id| self.streams.get(&id)).and_then(|s| s.live.as_ref()) {
+            live.send(crate::model::substitute(&text, &vars));
+        }
+    }
+
+    fn table(&self, kind: Rows, cx: &mut Context<Self>) -> impl IntoElement {
+        let (rows, id) = match kind {
+            Rows::Params => (&self.params, "params"),
+            Rows::Headers => (&self.headers, "headers"),
+        };
+        let mono = cx.theme().mono_font_family.clone();
+        v_flex()
+            .id(id)
+            .size_full()
+            .overflow_y_scroll()
+            .children(rows.iter().map(|row| {
+                let key = row.id;
+                line(cx)
+                    .id((id, key))
+                    .child(Checkbox::new(("on", key)).accessibility_label(t("启用这一行")).checked(row.on).on_change(cx.listener(move |this, on, _, cx| {
+                        if let Some(row) = this.rows(kind).iter_mut().find(|r| r.id == key) {
+                            row.on = *on;
+                        }
+                        this.touch(cx);
+                    })))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono.clone())
+                            .when(!row.on, |e| e.opacity(0.5))
+                            .child(div().w(relative(0.4)).child(Input::new(&row.name).appearance(false).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.value).appearance(false).small())),
+                    )
+                    .child(Button::new(("remove", key)).ghost().xsmall().icon(IconName::Close).accessibility_label(t("删除这一行")).on_click(cx.listener(move |this, _, _, cx| {
+                        this.rows(kind).retain(|r| r.id != key);
+                        this.touch(cx);
+                    })))
+            }))
+            .child(h_flex().p_2().child(Button::new("add").ghost().small().icon(IconName::Plus).label(if kind == Rows::Params { t("添加参数") } else { t("添加请求头") }).on_click(cx.listener(move |this, _, window, cx| {
+                let row = this.row(&Pair::new("", ""), window, cx);
+                row.name.update(cx, |s, cx| s.focus(window, cx));
+                this.rows(kind).push(row);
+                cx.notify();
+            }))))
+    }
+
+    fn assert_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let checks = match self.current.and_then(|id| self.exchanges.get(&id)) {
+            Some(Exchange::Done(outcome)) => outcome.checks.as_slice(),
+            _ => &[],
+        };
+        v_flex()
+            .id("asserts")
+            .size_full()
+            .overflow_y_scroll()
+            .children(self.asserts.iter().map(|row| {
+                let key = row.id;
+                let current = Assert { source: row.source.read(cx).value().to_string(), op: row.op, expect: row.expect.read(cx).value().to_string() };
+                // 改过的断言不沿用旧结果
+                let (mark, color) = match checks.iter().find(|(a, _)| *a == current) {
+                    Some((_, c)) if c.ok => ("✓", cx.theme().green),
+                    Some(_) => ("✕", cx.theme().red),
+                    None => ("·", cx.theme().muted_foreground),
+                };
+                line(cx)
+                    .id(("assert", key))
+                    .child(div().w(px(16.)).text_center().text_color(color).child(mark))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&row.source).appearance(false).small()))
+                    .child(div().w(px(76.)).child(picker(("op", key), None, None, Op::ALL.map(|o| t(o.label())).to_vec(), row.op as usize, cx, move |this, ix, _, cx| {
+                        if let Some(row) = this.asserts.iter_mut().find(|r| r.id == key) {
+                            row.op = Op::ALL[ix];
+                        }
+                        this.touch(cx);
+                    })))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).when(row.op != Op::Exists, |e| e.child(Input::new(&row.expect).appearance(false).small())))
+                    .child(Button::new(("remove-assert", key)).ghost().xsmall().icon(IconName::Close).accessibility_label(t("删除断言")).on_click(cx.listener(move |this, _, _, cx| {
+                        this.asserts.retain(|r| r.id != key);
+                        this.touch(cx);
+                    })))
+            }))
+            .child(h_flex().p_2().child(Button::new("add-assert").ghost().small().icon(IconName::Plus).label(t("添加断言")).on_click(cx.listener(|this, _, window, cx| {
+                let row = this.assert_row(&Assert { source: "status".into(), op: Op::Eq, expect: "200".into() }, window, cx);
+                this.asserts.push(row);
+                this.touch(cx);
+            }))))
+            .child(div().px_3().pb_3().text_color(cx.theme().muted_foreground).child(t("取值可以写 status、time、body、header:名称，或 $.data[0].id 这样的 JSON 路径。")))
+    }
+
+    fn auth_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let kinds = [t("无"), "Bearer Token".into(), "Basic".into(), "API Key".into()];
+        let (name, secret) = match self.auth {
+            AuthKind::None => (None, None),
+            AuthKind::Bearer => (None, Some(t("令牌"))),
+            AuthKind::Basic => (Some(t("用户名")), Some(t("密码"))),
+            AuthKind::Key => (Some(t("请求头名称")), Some(t("密钥"))),
+        };
+        let field = |label: SharedString, input: Input| v_flex().gap_1().child(div().text_color(muted).child(label.clone())).child(input.aria_label(label));
+        let reveal = Button::new("reveal").ghost().xsmall().icon(if self.reveal_auth { IconName::EyeOff } else { IconName::Eye }).tooltip(if self.reveal_auth { t("隐藏") } else { t("显示") }).on_click(cx.listener(|this, _, window, cx| {
+            this.reveal_auth = !this.reveal_auth;
+            let masked = !this.reveal_auth;
+            this.auth_secret.update(cx, |s, cx| s.set_masked(masked, window, cx));
+            cx.notify();
+        }));
+        v_flex()
+            .p_4()
+            .gap_4()
+            .max_w(px(460.))
+            .child(h_flex().child(TabBar::new("auth-kind").segmented().small().selected_index(self.auth as usize).children(kinds).on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.auth = AuthKind::ALL[*ix];
+                this.touch(cx);
+            }))))
+            .children(name.map(|label| field(label, Input::new(&self.auth_name))))
+            .children(secret.map(|label| field(label, Input::new(&self.auth_secret).suffix(reveal))))
+            .child(div().text_color(muted).child(if self.auth == AuthKind::None { t("这个请求不带鉴权信息。") } else { t("可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。") }))
+    }
+}
+
+/// 表格里的一行。
+fn line(cx: &App) -> Div {
+    h_flex().h(px(36.)).flex_shrink_0().pl_3().pr_2().gap_1().border_b_1().border_color(cx.theme().border)
+}
+
+pub fn phase_name(phase: Phase) -> SharedString {
+    match phase {
+        Phase::Dns => "DNS".into(),
+        Phase::Tcp => "TCP".into(),
+        Phase::Tls => "TLS".into(),
+        Phase::Send => t("发送"),
+        Phase::Wait => t("等待"),
+        Phase::Download => t("下载"),
+    }
+}
+
+pub fn phase_color(phase: Phase, status: u16, cx: &App) -> Hsla {
+    match phase {
+        Phase::Wait => cx.theme().muted_foreground.opacity(0.35),
+        Phase::Download => status_color(status, cx),
+        _ => cx.theme().link,
+    }
+}
+
+/// 两块面板之间只画一小段把手，不画贯穿的分隔线。
+fn grip() -> ResizeHandleRenderer {
+    Rc::new(|handle, _, cx| {
+        let color = if handle.is_active() { cx.theme().link } else { cx.theme().sidebar_accent };
+        Some(div().absolute().top(relative(0.5)).mt(px(-18.)).h(px(36.)).w(px(3.)).left(px(2.)).rounded_full().bg(color).into_any_element())
+    })
+}
