@@ -1,9 +1,10 @@
 //! 接口、环境和断言，以及它们的 TOML 文件格式。
 
 use crate::http::Response;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -307,7 +308,8 @@ impl Endpoint {
 
 // ---- 变量 ----
 
-pub type Vars = BTreeMap<String, String>;
+/// 保持添加的顺序。
+pub type Vars = IndexMap<String, String>;
 
 /// 替换 `{{名称}}`；没有定义的原样保留。
 pub fn substitute(text: &str, vars: &Vars) -> String {

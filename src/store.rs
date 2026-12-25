@@ -6,7 +6,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -317,8 +316,11 @@ struct EnvTable {
     /// 只列名字，值在系统钥匙串里。
     #[serde(default)]
     secrets: Vec<String>,
+    /// 变量的顺序；不写就是 vars 在前、secrets 在后。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    order: Vec<String>,
     #[serde(default)]
-    vars: BTreeMap<String, String>,
+    vars: Vars,
 }
 
 /// 文件名里不能出现的字符换成下划线，也避开 Windows 的保留名。
@@ -468,6 +470,9 @@ impl Workspace {
                 let value = self.secrets.get(&env_key(&self.root, &table.name, &name)).unwrap_or_default();
                 vars.insert(name, value);
             }
+            if !table.order.is_empty() {
+                vars.sort_by_cached_key(|name, _| table.order.iter().position(|o| o == name).unwrap_or(usize::MAX));
+            }
             self.envs.push(Env { name: table.name, vars });
         }
     }
@@ -482,8 +487,10 @@ impl Workspace {
             for (name, value) in &secret {
                 self.secrets.set(&env_key(&self.root, &env.name, name), value);
             }
+            let plain = open.iter().chain(&secret).map(|(name, _)| *name).eq(env.vars.keys());
             file.env.push(EnvTable {
                 name: env.name.clone(),
+                order: if plain { vec![] } else { env.vars.keys().cloned().collect() },
                 secrets: secret.into_iter().map(|(name, _)| name.clone()).collect(),
                 vars: open.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             });
@@ -504,9 +511,19 @@ impl Workspace {
         }
     }
 
+    /// 在所有环境里给变量改名；密钥按变量名存放，旧的要清掉。
+    pub fn rename_var(&mut self, old: &str, new: &str) {
+        for env in &mut self.envs {
+            if let Some(value) = env.vars.shift_remove(old) {
+                env.vars.insert(new.into(), value);
+                self.secrets.set(&env_key(&self.root, &env.name, old), "");
+            }
+        }
+    }
+
     pub fn forget_var(&mut self, name: &str) {
         for env in &mut self.envs {
-            env.vars.remove(name);
+            env.vars.shift_remove(name);
             self.secrets.set(&env_key(&self.root, &env.name, name), "");
         }
     }

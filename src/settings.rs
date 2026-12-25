@@ -261,12 +261,13 @@ impl Roundtrip {
         self.settings.lang = lang;
         i18n::set(lang);
         // 输入框的占位文字是创建时写进去的，要逐个换掉
-        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.new_var, t("变量名")), (&self.new_value, t("值")), (&self.find, t("搜索，或 $.路径"))];
+        let hints = [(&self.filter, t("筛选")), (&self.url, t("输入地址，或粘贴 cURL")), (&self.find, t("搜索，或 $.路径"))];
         for (state, hint) in hints {
             state.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         }
         self.store(cx);
         self.load(window, cx);
+        self.load_env_rows(window, cx);
         self.refresh_tree(cx);
         self.touch(cx);
     }

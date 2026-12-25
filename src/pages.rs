@@ -178,36 +178,29 @@ impl Roundtrip {
         let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
         let name_cell = || div().w(px(200.)).flex_shrink_0();
         let value_cell = || div().flex_1().min_w_0().max_w(px(560.));
-        let titles = row().text_color(muted).child(name_cell().child(t("变量名"))).child(value_cell().child(t("值")));
+        // 左边多留一点，和输入框里的文字对齐
+        let titles = row().text_color(muted).child(name_cell().pl_2().child(t("变量名"))).child(value_cell().pl_2().child(t("值")));
         let drop_tip = if many { t("从所有环境删除这个变量") } else { t("删除变量") };
-        let rows = self.env_rows.iter().enumerate().map(|(at, var)| {
-            let secret = is_secret(&var.name);
-            row()
-                .child(name_cell().truncate().font_family(mono.clone()).child(var.name.clone()))
-                .child(value_cell().font_family(mono.clone()).child(Input::new(&var.value).small().aria_label(var.name.clone())))
-                .when(secret, |e| {
-                    e.child(Button::new(("show-var", at)).ghost().xsmall().icon(if var.reveal { IconName::EyeOff } else { IconName::Eye }).tooltip(if var.reveal { t("隐藏") } else { t("显示") }).on_click(cx.listener(move |this, _, window, cx| {
-                        let Some(row) = this.env_rows.get_mut(at) else { return };
+        let rows = self.env_rows.iter().map(|var| {
+            let id = var.id;
+            let mut value = Input::new(&var.value).small().aria_label(t("值"));
+            if is_secret(&var.name.read(cx).value()) {
+                value = value.suffix(Button::new(("show-var", id)).ghost().xsmall().icon(if var.reveal { IconName::EyeOff } else { IconName::Eye }).tooltip(if var.reveal { t("隐藏") } else { t("显示") }).on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(row) = this.env_rows.iter_mut().find(|r| r.id == id) {
                         row.reveal = !row.reveal;
-                        let masked = !row.reveal;
-                        row.value.update(cx, |s, cx| s.set_masked(masked, window, cx));
-                        cx.notify();
-                    })))
-                })
-                .child(Button::new(("drop-var", at)).ghost().xsmall().icon(IconName::Close).tooltip(drop_tip.clone()).on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(name) = this.env_rows.get(at).map(|r| r.name.clone()) else { return };
-                    this.ws.forget_var(&name);
-                    this.load_env_rows(window, cx);
-                    this.touch(cx);
-                })))
+                    }
+                    this.mask_var(id, window, cx);
+                })));
+            }
+            row()
+                .child(name_cell().font_family(mono.clone()).child(Input::new(&var.name).small().aria_label(t("变量名"))))
+                .child(value_cell().font_family(mono.clone()).child(value))
+                .child(Button::new(("drop-var", id)).ghost().xsmall().icon(IconName::Close).tooltip(drop_tip.clone()).on_click(cx.listener(move |this, _, _, cx| this.drop_var(id, cx))))
         });
         let rows: Vec<_> = rows.collect();
-        let adding = row()
-            .child(name_cell().child(Input::new(&self.new_var).small().aria_label(t("变量名"))))
-            .child(value_cell().child(Input::new(&self.new_value).small().aria_label(t("值"))))
-            .child(Button::new("add-var").outline().small().label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
+        let adding = h_flex().px_6().py_2().flex_shrink_0().child(Button::new("add-var").outline().small().icon(IconName::Plus).label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
         v_flex().size_full().child(page_head(t("环境变量"), hint, cx)).child(bar).child(
-            v_flex().id("envs").flex_1().min_h_0().overflow_y_scroll().child(titles).children(rows).child(adding),
+            v_flex().id("envs").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.env_scroll).child(titles).children(rows).child(adding),
         )
     }
 
@@ -251,7 +244,7 @@ impl Roundtrip {
                 }
             }
             None => {
-                let vars: Vars = self.env_rows.iter().map(|r| (r.name.clone(), String::new())).collect();
+                let vars: Vars = self.env_rows.iter().filter(|r| !r.key.is_empty()).map(|r| (r.key.clone(), String::new())).collect();
                 // 新建完就切过去，接着填值
                 self.settings.env = name.clone();
                 self.ws.envs.push(Env { name, vars });

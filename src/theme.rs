@@ -202,6 +202,8 @@ pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
     theme.dark_theme = dark;
     // 右上角是发送按钮，提示放右下角
     theme.notification.placement = Anchor::BottomRight;
+    // 输入框获得焦点时只把边框变色，外面不再加一圈粗边
+    theme.focus_ring = false;
     match settings.mode {
         Mode::System => Theme::sync_system_appearance(None, cx),
         Mode::Light => Theme::change(ThemeMode::Light, None, cx),

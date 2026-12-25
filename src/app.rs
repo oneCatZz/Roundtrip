@@ -168,10 +168,14 @@ pub struct Runner {
 }
 
 pub struct EnvRow {
-    pub name: String,
+    pub id: usize,
+    /// 已经存下的变量名；刚添加、还没填好名字的为空。
+    pub key: String,
+    pub name: Entity<InputState>,
     /// 当前环境里的值。
     pub value: Entity<InputState>,
     pub reveal: bool,
+    _events: [Subscription; 2],
 }
 
 pub struct Roundtrip {
@@ -240,8 +244,7 @@ pub struct Roundtrip {
 
     pub runner: Runner,
     pub env_rows: Vec<EnvRow>,
-    pub new_var: Entity<InputState>,
-    pub new_value: Entity<InputState>,
+    pub env_scroll: ScrollHandle,
     pub prefs: Prefs,
 
     next: usize,
@@ -250,7 +253,6 @@ pub struct Roundtrip {
     pub fault: Option<model::Fault>,
     autosave: Option<Task<()>>,
     row_events: Vec<Subscription>,
-    env_events: Vec<Subscription>,
     _events: Vec<Subscription>,
 }
 
@@ -263,8 +265,6 @@ impl Roundtrip {
         let auth_secret = cx.new(|cx| InputState::new(window, cx).masked(true));
         let timeout = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.len() <= 6 && text.chars().all(|c| c.is_ascii_digit())));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索，或 $.路径")));
-        let new_var = cx.new(|cx| InputState::new(window, cx).placeholder(t("变量名")));
-        let new_value = cx.new(|cx| InputState::new(window, cx).placeholder(t("值")));
         let editor = |language: &'static str, window: &mut Window, cx: &mut App| {
             cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).folding(true).indent_guides(false).soft_wrap(true))
         };
@@ -310,19 +310,6 @@ impl Roundtrip {
                 }
                 this.touch(cx);
             }),
-            cx.subscribe_in(&new_var, window, |this, state, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.add_var(window, cx),
-                InputEvent::Change => {
-                    let secret = model::is_secret(&state.read(cx).value());
-                    this.new_value.update(cx, |s, cx| s.set_masked(secret, window, cx));
-                }
-                _ => {}
-            }),
-            cx.subscribe_in(&new_value, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_var(window, cx);
-                }
-            }),
             cx.subscribe_in(&find, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => this.find_changed(window, cx),
                 InputEvent::PressEnter { shift, .. } => this.find_next(!shift, cx),
@@ -338,6 +325,7 @@ impl Roundtrip {
                 cx.notify();
             }),
             cx.on_app_quit(|this, cx| {
+                this.settle_vars(cx);
                 this.flush(cx);
                 history::settle();
                 async {}
@@ -414,15 +402,13 @@ impl Roundtrip {
             view: BodyView::Pretty,
             runner: Runner::default(),
             env_rows: vec![],
-            new_var,
-            new_value,
+            env_scroll: ScrollHandle::new(),
             prefs,
             next: 0,
             warned: false,
             fault: None,
             autosave: None,
             row_events: vec![],
-            env_events: vec![],
             _events: events,
         }
     }
@@ -451,6 +437,7 @@ impl Roundtrip {
         self.open = self.settings.open.iter().filter_map(id_of).collect();
         let current = id_of(&self.settings.current).filter(|id| self.open.contains(id)).or(self.open.first().copied()).or(self.ws.endpoints.first().map(|e| e.id));
         self.refresh_tree(cx);
+        self.env_rows.clear();
         self.load_env_rows(window, cx);
         match current {
             Some(id) => self.select(id, window, cx),
@@ -847,15 +834,16 @@ impl Roundtrip {
     }
 
     pub fn set_env(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_vars(cx);
         let Some(env) = self.ws.envs.get(ix) else { return };
         self.settings.env = env.name.clone();
         self.load_env_rows(window, cx);
         self.touch(cx);
     }
 
-    /// 列出所有环境用到的变量名，值取当前环境的。
+    /// 列出所有环境用到的变量名，值取当前环境的。还没填好名字的行留着。
     pub fn load_env_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.env_events.clear();
+        let drafts: Vec<EnvRow> = std::mem::take(&mut self.env_rows).into_iter().filter(|r| r.key.is_empty()).collect();
         let current = self.env_index();
         let mut names: Vec<String> = vec![];
         for env in &self.ws.envs {
@@ -865,52 +853,132 @@ impl Roundtrip {
                 }
             }
         }
-        self.env_rows = names
-            .into_iter()
-            .map(|name| {
-                let value = self.ws.envs.get(current).and_then(|e| e.vars.get(&name)).cloned().unwrap_or_default();
-                let state = cx.new(|cx| InputState::new(window, cx).masked(model::is_secret(&name)).default_value(value));
-                let key = name.clone();
-                self.env_events.push(cx.subscribe(&state, move |this, state, event, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        let value = state.read(cx).value().to_string();
-                        if let Some(env) = this.ws.envs.get_mut(current) {
-                            env.vars.insert(key.clone(), value);
-                        }
-                        this.touch(cx);
-                    }
-                }));
-                EnvRow { value: state, name, reveal: false }
-            })
-            .collect();
+        for name in names {
+            let value = self.ws.envs.get(current).and_then(|e| e.vars.get(&name)).cloned().unwrap_or_default();
+            let row = self.env_row(name, value, window, cx);
+            self.env_rows.push(row);
+        }
+        self.env_rows.extend(drafts);
         cx.notify();
     }
 
+    fn env_row(&mut self, key: String, value: String, window: &mut Window, cx: &mut Context<Self>) -> EnvRow {
+        self.next += 1;
+        let id = self.next;
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(t("变量名")).default_value(key.clone()));
+        let value = cx.new(|cx| InputState::new(window, cx).placeholder(t("值")).masked(model::is_secret(&key)).default_value(value));
+        let events = [
+            cx.subscribe_in(&name, window, move |this, _, event, window, cx| match event {
+                InputEvent::Change => this.mask_var(id, window, cx),
+                InputEvent::PressEnter { .. } => {
+                    if let Some(row) = this.env_rows.iter().find(|r| r.id == id) {
+                        row.value.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+                // 离开输入框才改名，免得输到一半的名字也存进去
+                InputEvent::Blur => this.name_var(id, window, cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&value, window, move |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    let Some(key) = this.env_rows.iter().find(|r| r.id == id).map(|r| r.key.clone()).filter(|k| !k.is_empty()) else { return };
+                    let (current, value) = (this.env_index(), state.read(cx).value().to_string());
+                    if let Some(env) = this.ws.envs.get_mut(current) {
+                        env.vars.insert(key, value);
+                    }
+                    this.touch(cx);
+                }
+                // 在最后一行按回车，接着填下一个
+                InputEvent::PressEnter { .. } => {
+                    if this.env_rows.last().is_some_and(|r| r.id == id && !r.key.is_empty()) {
+                        this.add_var(window, cx);
+                    }
+                }
+                _ => {}
+            }),
+        ];
+        EnvRow { id, key, name, value, reveal: false, _events: events }
+    }
+
+    /// 名字像密钥的，值显示成圆点。
+    pub fn mask_var(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.env_rows.iter().find(|r| r.id == id) else { return };
+        let masked = !row.reveal && model::is_secret(&row.name.read(cx).value());
+        row.value.update(cx, |s, cx| s.set_masked(masked, window, cx));
+        cx.notify();
+    }
+
+    /// 在最下面加一个空行。
     pub fn add_var(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_var.read(cx).value().trim().to_string();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
-            window.push_notification(toast(notification::NotificationType::Warning, t("变量名只能用字母、数字、点、_ 和 -")), cx);
-            return;
+        let row = self.env_row(String::new(), String::new(), window, cx);
+        row.name.update(cx, |s, cx| s.focus(window, cx));
+        self.env_rows.push(row);
+        self.env_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    pub fn drop_var(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(at) = self.env_rows.iter().position(|r| r.id == id) else { return };
+        let row = self.env_rows.remove(at);
+        if !row.key.is_empty() {
+            self.ws.forget_var(&row.key);
         }
-        if self.env_rows.iter().any(|r| r.name == name) {
-            window.push_notification(toast(notification::NotificationType::Warning, t("已经有同名的变量")), cx);
-            return;
-        }
-        // 填的值只给当前环境，其他环境先留空
-        let (current, value) = (self.env_index(), self.new_value.read(cx).value().to_string());
-        for (ix, env) in self.ws.envs.iter_mut().enumerate() {
-            env.vars.insert(name.clone(), if ix == current { value.clone() } else { String::new() });
-        }
-        self.new_value.update(cx, |s, cx| {
-            s.set_masked(false, window, cx);
-            s.set_value("", window, cx);
-        });
-        self.new_var.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
-        });
-        self.load_env_rows(window, cx);
         self.touch(cx);
+    }
+
+    /// 存下一行的变量名；不能用就提示，已有的变量改回原来的名字。
+    fn name_var(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Err(problem) = self.settle_var(id, cx) else { return };
+        if let Some(row) = self.env_rows.iter().find(|r| r.id == id && !r.key.is_empty()) {
+            let key = row.key.clone();
+            row.name.update(cx, |s, cx| s.set_value(key, window, cx));
+            self.mask_var(id, window, cx);
+        }
+        window.push_notification(toast(notification::NotificationType::Warning, problem), cx);
+    }
+
+    /// 切换环境或退出之前，把填好的变量名都存下来。
+    fn settle_vars(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<usize> = self.env_rows.iter().map(|r| r.id).collect();
+        for id in ids {
+            self.settle_var(id, cx).ok();
+        }
+    }
+
+    /// 变量名有改动就存下来，返回不能用的原因。
+    fn settle_var(&mut self, id: usize, cx: &mut Context<Self>) -> Result<(), SharedString> {
+        let Some(at) = self.env_rows.iter().position(|r| r.id == id) else { return Ok(()) };
+        let row = &self.env_rows[at];
+        let (old, name) = (row.key.clone(), row.name.read(cx).value().trim().to_string());
+        if name == old {
+            return Ok(());
+        }
+        if name.is_empty() {
+            return Err(t("名称不能为空"));
+        }
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
+            return Err(t("变量名只能用字母、数字、点、_ 和 -"));
+        }
+        if self.env_rows.iter().any(|r| r.key == name) {
+            return Err(t("已经有同名的变量"));
+        }
+        if old.is_empty() {
+            // 填的值只给当前环境，其他环境先留空
+            let (current, value) = (self.env_index(), row.value.read(cx).value().to_string());
+            for (ix, env) in self.ws.envs.iter_mut().enumerate() {
+                env.vars.insert(name.clone(), if ix == current { value.clone() } else { String::new() });
+            }
+        } else {
+            self.ws.rename_var(&old, &name);
+        }
+        self.env_rows[at].key = name;
+        // 文件里的顺序和界面上一样
+        let rows = &self.env_rows;
+        for env in &mut self.ws.envs {
+            env.vars.sort_by_cached_key(|name, _| rows.iter().position(|r| r.key == *name).unwrap_or(usize::MAX));
+        }
+        self.touch(cx);
+        Ok(())
     }
 
     // ---- 发送 ----
