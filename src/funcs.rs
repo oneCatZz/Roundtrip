@@ -45,7 +45,9 @@ pub fn call(name: &str) -> Option<String> {
 
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
-    rustls::crypto::ring::default_provider().secure_random.fill(&mut out).ok();
+    #[allow(deprecated)] // 只用它的随机数，和 `net::tls` 是同一个
+    let provider = rustls::crypto::ring::default_provider();
+    provider.secure_random.fill(&mut out).ok();
     out
 }
 

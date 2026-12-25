@@ -1054,10 +1054,10 @@ impl Roundtrip {
 
     /// 当前接口替换变量后的真实地址；`encode` 为假时保留可读的中文。
     pub fn resolved_url(endpoint: &Endpoint, vars: &Vars) -> String {
-        Self::address(endpoint, |text| model::substitute(text, vars))
+        Self::fill_url(endpoint, |text| model::substitute(text, vars))
     }
 
-    fn address(endpoint: &Endpoint, fill: impl Fn(&str) -> String) -> String {
+    fn fill_url(endpoint: &Endpoint, fill: impl Fn(&str) -> String) -> String {
         let mut url = fill(endpoint.url.trim());
         for p in endpoint.params.iter().filter(|p| p.on && !p.name.is_empty()) {
             url.push(if url.contains('?') { '&' } else { '?' });
@@ -1094,7 +1094,7 @@ impl Roundtrip {
             AuthKind::Key if name.is_empty() => return Err("API Key 还没有填请求头名称".into()),
             AuthKind::Key => headers.push((name, secret)),
         }
-        let mut request = http::Request { method: endpoint.method.clone(), url: Self::address(endpoint, |text| model::expand(text, vars)), headers, body: http::Body::default() };
+        let mut request = http::Request { method: endpoint.method.clone(), url: Self::fill_url(endpoint, |text| model::expand(text, vars)), headers, body: http::Body::default() };
         match endpoint.protocol {
             Protocol::Http => {
                 let typed = request.headers.iter().position(|(k, _)| model::is_type(k));
