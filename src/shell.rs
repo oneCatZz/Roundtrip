@@ -76,7 +76,7 @@ impl Render for Roundtrip {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.go(Page::Settings, cx)))
             .on_action(cx.listener(|this, _: &FindInResponse, window, cx| this.focus_find(window, cx)))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(h_flex().flex_1().min_h_0().items_stretch().when(self.settings.sidebar, |e| e.child(self.side(cx))).child(content))
     }
 }
@@ -84,6 +84,7 @@ impl Render for Roundtrip {
 impl Roundtrip {
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        self.mark_tree(cx);
         cx.notify();
     }
 
@@ -97,7 +98,7 @@ impl Roundtrip {
             .child(Button::new("empty-new").primary().mt_3().label(t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx))))
     }
 
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.open.iter().position(|id| Some(*id) == self.current && self.page == Page::Request);
         let tabs = self.open.iter().filter_map(|&id| {
             let endpoint = self.ws.get(id)?;
@@ -106,8 +107,9 @@ impl Roundtrip {
             // 有的主题里标签底色和标题栏一样，所以自己铺一层，和侧栏的选中项同色
             let fill = active.then(|| div().absolute().inset_0().rounded(radius).bg(theme::selected(cx.theme())));
             let name = div().min_w_0().truncate().when(!active, |e| e.text_color(cx.theme().muted_foreground)).child(endpoint.name.clone());
-            // 鼠标移到标签上才显示；位置一直留着，标签宽度不会跳
-            let close = div().flex_shrink_0().ml_1().mr(px(-8.)).invisible().group_hover(group.clone(), |e| e.visible()).child(
+            // 鼠标移到标签上才显示，盖在标签右端，平时不占位置
+            let ground = if active { theme::selected(cx.theme()) } else { cx.theme().sidebar };
+            let close = h_flex().absolute().top_0().bottom_0().right_0().px_1().rounded(radius).bg(ground).invisible().group_hover(group.clone(), |e| e.visible()).child(
                 Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.close(id, window, cx);
@@ -124,12 +126,21 @@ impl Roundtrip {
             )
         });
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
-        // 标签多了会滚出去，用“第几个 / 总数”提示，点开能看到全部
-        let counter = (self.open.len() > 1).then(|| {
-            let at = selected.map_or("-".into(), |at| (at + 1).to_string());
+        // 标签放不下、会滚出去时，用“第几个 / 总数”提示，点开能看到全部。
+        // 放不放得下看上一帧的排版，变了就再画一次
+        let crowded = self.tab_scroll.max_offset().x > px(0.);
+        let (scroll, view) = (self.tab_scroll.clone(), cx.entity_id());
+        window.on_next_frame(move |_, cx| {
+            if (scroll.max_offset().x > px(0.)) != crowded {
+                cx.notify(view);
+            }
+        });
+        let counter = (crowded && self.open.len() > 1).then(|| {
+            let total = self.open.len();
+            let label = selected.map_or(total.to_string(), |at| format!("{}/{total}", at + 1));
             let names: Vec<(usize, String)> = self.open.iter().filter_map(|&id| self.ws.get(id).map(|e| (id, format!("{}  {}", e.badge(), e.name)))).collect();
             let (view, keep) = (cx.entity(), self.current);
-            Button::new("tab-count").ghost().small().label(format!("{at}/{}", self.open.len())).dropdown_caret(true).tooltip(t("打开的标签")).dropdown_menu(move |menu, _, _| {
+            Button::new("tab-count").ghost().small().label(label).dropdown_caret(true).tooltip(t("打开的标签")).dropdown_menu(move |menu, _, _| {
                 let menu = names.iter().fold(menu.scrollable(true).max_h(px(420.)).max_w(px(460.)), |menu, (id, name)| {
                     let (id, view) = (*id, view.clone());
                     menu.item(PopupMenuItem::new(name.clone()).checked(keep == Some(id)).on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx))))
@@ -140,12 +151,19 @@ impl Roundtrip {
                     .item(PopupMenuItem::new(t("关闭全部标签")).on_click(move |_, window, cx| all.update(cx, |this, cx| this.close_tabs(None, window, cx))))
             })
         });
+        let target = cx.entity();
         // 不要整条灰底，只让当前标签浮起来
         let bar = TabBar::new("open-requests").segmented().bg(cx.theme().transparent).max_w_full().max_width(px(240.)).track_scroll(&self.tab_scroll).on_click(cx.listener(|this, at: &usize, window, cx| {
             if let Some(&id) = this.open.get(*at) {
                 this.select(id, window, cx);
             }
-        }));
+        }))
+        .context_menu(move |at, menu, _, cx| {
+            let Some(id) = target.read(cx).open.get(at).copied() else { return menu };
+            let (others, all) = (target.clone(), target.clone());
+            menu.item(PopupMenuItem::new(t("关闭其他标签")).on_click(move |_, window, cx| others.update(cx, |this, cx| this.close_tabs(Some(id), window, cx))))
+                .item(PopupMenuItem::new(t("关闭全部标签")).on_click(move |_, window, cx| all.update(cx, |this, cx| this.close_tabs(None, window, cx))))
+        });
         // 标题栏里按下鼠标会被系统当成拖动窗口，要先拦住，按钮才收得到点击
         let hold = |button: Button| div().flex_shrink_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button);
         TitleBar::new().h(px(44.)).bg(cx.theme().sidebar).border_b_0().child(
@@ -179,8 +197,9 @@ impl Roundtrip {
                 .gap_2()
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
-                .when(!active, |e| e.hover(|e| e.bg(cx.theme().accent)))
-                .when(active, |e| e.bg(theme::selected(cx.theme())).font_weight(FontWeight::SEMIBOLD))
+                .hover(|e| e.bg(cx.theme().accent))
+                // 灰底留给当前接口和标签，这里只用图标颜色和粗体
+                .when(active, |e| e.font_weight(FontWeight::SEMIBOLD))
                 .child(Icon::new(icon).size_4().text_color(if active { accent } else { cx.theme().muted_foreground }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
@@ -445,7 +464,7 @@ impl Roundtrip {
             if first.replace(false) {
                 name.update(cx, |s, cx| s.focus(window, cx));
             }
-            let tabs = TabBar::new("protocol").segmented().selected_index(protocol.get() as usize).on_click({
+            let tabs = segments("protocol", protocol.get() as usize, Protocol::ALL.map(|p| p.label()), cx).on_click({
                 let protocol = protocol.clone();
                 move |ix: &usize, window, _| {
                     protocol.set(Protocol::ALL[*ix]);
@@ -462,7 +481,7 @@ impl Roundtrip {
                         .gap_3()
                         .child(labelled(t("名称"), Input::new(&name).aria_label(t("名称")), cx))
                         .child(labelled(t("分组"), Input::new(&folder).aria_label(t("分组")), cx))
-                        .child(labelled(t("协议"), h_flex().child(tabs.children(Protocol::ALL.map(|p| p.label()))), cx)),
+                        .child(labelled(t("协议"), h_flex().child(tabs), cx)),
                 )
                 .footer(h_flex().justify_end().gap_2().child(cancel_button()).child(Button::new("dialog-ok").primary().label(t("保存")).on_click(move |_, window, cx| {
                     if ok(window, cx) {
@@ -623,6 +642,22 @@ pub fn picker(id: impl Into<ElementId>, tip: Option<(Glyph, SharedString)>, tint
     })
 }
 
+/// 几选一的分段按钮。
+pub fn segments(id: impl Into<ElementId>, selected: usize, labels: impl IntoIterator<Item = impl Into<SharedString>>, cx: &App) -> TabBar {
+    let theme = cx.theme();
+    let bar = TabBar::new(id).segmented();
+    let labels = labels.into_iter().map(Into::into);
+    if !theme.is_dark() {
+        return bar.selected_index(selected).children(labels.collect::<Vec<SharedString>>());
+    }
+    // 组件把选中项涂成窗口底色，深色主题里比周围还暗，看着像凹下去，所以自己铺一层亮的
+    let (fill, radius) = (theme.tab_bar_segmented.blend(theme.foreground.opacity(0.18)), theme.radius - px(2.));
+    bar.children(labels.enumerate().map(|(ix, label)| {
+        let active = ix == selected;
+        Tab::new().aria_label(label.clone()).rounded(radius).selected(active).when(active, |tab| tab.child(div().absolute().inset_0().rounded(radius).bg(fill))).child(div().relative().child(label))
+    }))
+}
+
 /// 浮在底面上的面板。
 pub fn panel(cx: &App) -> Div {
     let theme = cx.theme();
@@ -679,9 +714,16 @@ pub fn badge_color(badge: &str, cx: &App) -> Hsla {
     }
 }
 
+/// 标记上的文字颜色，保证在标记的浅底上看得清。
+pub fn badge_text(badge: &str, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    let tone = badge_color(badge, cx);
+    theme::legible(tone, theme::selected(theme).blend(tone.opacity(0.12)), theme.is_dark())
+}
+
 pub fn badge(badge: &str, cx: &App) -> Div {
     let tone = badge_color(badge, cx);
-    div().px(px(5.)).rounded(px(5.)).bg(tone.opacity(0.12)).text_center().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).text_color(tone).child(badge.to_string())
+    div().px(px(5.)).rounded(px(5.)).bg(tone.opacity(0.12)).text_center().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).text_color(badge_text(badge, cx)).child(badge.to_string())
 }
 
 /// 发送的快捷键，给提示文字用。
@@ -715,7 +757,13 @@ pub fn status_color(status: u16, cx: &App) -> Hsla {
     if status < 400 { cx.theme().green } else { cx.theme().red }
 }
 
-pub fn millis(duration: std::time::Duration) -> String {
+pub fn elapsed(duration: std::time::Duration) -> String {
     let ms = duration.as_secs_f32() * 1000.;
-    if ms < 10. { format!("{ms:.1}") } else { format!("{ms:.0}") }
+    if ms < 10. {
+        format!("{ms:.1} ms")
+    } else if ms < 999.5 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.)
+    }
 }

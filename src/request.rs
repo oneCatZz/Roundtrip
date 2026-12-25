@@ -1,4 +1,4 @@
-//! 请求页：地址栏、往返条和左侧的请求面板。
+//! 请求页：地址栏和左侧的请求面板。
 
 use crate::{
     app::*,
@@ -8,7 +8,7 @@ use crate::{
     i18n::{t, tf},
     import,
     model::{Assert, AuthKind, BodyKind, Extract, Field, Op, Pair, Protocol, bodyless, essence, is_json, is_type, json_fault, mime_of},
-    shell::{badge, badge_color, empty, millis, panel, picker, send_keys, status_color, toast},
+    shell::{badge, badge_color, badge_text, empty, panel, picker, segments, send_keys, status_color, toast},
     theme,
 };
 use gpui_kit::{
@@ -28,7 +28,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc};
 
 /// 每种协议用得到的标签。
 pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
@@ -50,14 +50,13 @@ impl Roundtrip {
             .pt(px(1.))
             .when(self.settings.sidebar, |e| e.pl_0())
             .child(self.address(window, cx))
-            .child(self.preview(cx))
-            .children(self.trip(cx))
+            .child(self.preview(cx).unwrap_or_else(|| div().h_2().flex_shrink_0()))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("exchange")
                         .with_handle_appearance(grip())
                         .child(resizable_panel().size_range(px(280.)..px(4000.)).child(split(div()).pr_1().child(self.request_panel(cx))))
-                        .child(resizable_panel().size_range(px(280.)..px(4000.)).child(split(div()).pl_1().child(self.response_panel(cx)))),
+                        .child(resizable_panel().size_range(px(280.)..px(4000.)).child(split(div()).pl_1().child(self.response_panel(window, cx)))),
                 ),
             )
     }
@@ -71,7 +70,7 @@ impl Roundtrip {
         let method = if protocol == Protocol::Http {
             let at = METHODS.iter().position(|m| *m == self.method).unwrap_or(0);
             let tone = badge_color(&self.method, cx);
-            let button = picker("method", None, Some(tone), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
+            let button = picker("method", None, Some(badge_text(&self.method, cx)), METHODS.map(SharedString::from).to_vec(), at, cx, |this, ix, _, cx| {
                 this.method = METHODS[ix].into();
                 this.leave_body(cx);
                 // 标签和左侧列表显示的是接口里的方法，不等自动保存，马上更新
@@ -167,8 +166,8 @@ impl Roundtrip {
         Self::endpoint_menu(view, id, menu.item(send).separator())
     }
 
-    /// 替换变量后的真实地址，没有值的变量标红。
-    fn preview(&self, cx: &App) -> impl IntoElement {
+    /// 替换变量后的真实地址，没有值的变量标红；和地址栏里写的一样就不显示。
+    fn preview(&self, cx: &App) -> Option<Div> {
         let text = |s: &Entity<input::InputState>| s.read(cx).value().to_string();
         let draft = crate::model::Endpoint {
             url: text(&self.url),
@@ -176,6 +175,9 @@ impl Roundtrip {
             ..Default::default()
         };
         let url = Self::resolved_url(&draft, &self.vars());
+        if url == draft.url {
+            return None;
+        }
         let undefined = HighlightStyle { color: Some(cx.theme().red), ..Default::default() };
         let mut marks = vec![];
         let mut from = 0;
@@ -187,14 +189,15 @@ impl Roundtrip {
             }
             from = end;
         }
-        div()
+        let line = div()
             .px_3()
             .py_2()
             .text_size(px(self.settings.ui.size - 1.))
             .font_family(cx.theme().mono_font_family.clone())
             .text_color(cx.theme().muted_foreground)
             .truncate()
-            .child(StyledText::new(url).with_highlights(marks))
+            .child(StyledText::new(url).with_highlights(marks));
+        Some(line)
     }
 
     pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,7 +223,7 @@ impl Roundtrip {
         let editors = codegen::TARGETS.map(|(_, language, make)| cx.new(|cx| EditorState::new(window, cx).language(language).line_number(false).soft_wrap(true).default_value(make(&request))));
         let (chosen, view) = (Rc::new(Cell::new(1)), cx.entity());
         window.open_dialog(cx, move |dialog, _, cx| {
-            let tabs = TabBar::new("code-language").segmented().small().selected_index(chosen.get()).children(codegen::TARGETS.map(|(name, ..)| name)).on_click({
+            let tabs = segments("code-language", chosen.get(), codegen::TARGETS.map(|(name, ..)| name), cx).small().on_click({
                 let chosen = chosen.clone();
                 move |ix: &usize, window, _| {
                     chosen.set(*ix);
@@ -246,45 +249,6 @@ impl Roundtrip {
                     copier.update(cx, |this, cx| this.copy(text, "已复制", window, cx));
                 })))
         });
-    }
-
-    /// 往返条：平时不占位置，发送后才出现。
-    fn trip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme();
-        let strip = |color: Hsla| div().h(px(6.)).rounded_full().bg(color);
-        let row = h_flex().h(px(34.)).px_3().mb_2().flex_shrink_0().text_size(px(self.settings.ui.size - 1.)).text_color(theme.muted_foreground);
-        let content = match self.shown()? {
-            Exchange::Failed(_) => return None,
-            Exchange::Sending { .. } => row.child(
-                strip(theme.sidebar_accent).w_full().relative().overflow_hidden().child(
-                    strip(theme::accent(theme)).absolute().top_0().w(relative(0.18)).with_animation(
-                        "travel",
-                        Animation::new(Duration::from_millis(1800)).repeat(),
-                        // 去程和回程
-                        |bar, t| bar.left(relative(0.82 * ease_in_out(if t < 0.5 { t * 2. } else { 2. - t * 2. }))),
-                    ),
-                ),
-            ),
-            Exchange::Done(outcome) => {
-                let response = &outcome.response;
-                let total = response.total().as_secs_f32().max(1e-6);
-                // 极短的阶段也留出一点宽度，再整体归一
-                let weights: Vec<f32> = response.timing.iter().map(|(_, d)| (d.as_secs_f32() / total).max(0.025)).collect();
-                let sum: f32 = weights.iter().sum();
-                let segments = response.timing.iter().zip(&weights).map(|((phase, d), w)| {
-                    let share = w / sum;
-                    v_flex()
-                        .w(relative(share))
-                        .gap_1()
-                        .child(div().h(px(16.)).whitespace_nowrap().overflow_hidden().when(share > 0.08, |e| e.child(format!("{} {}", phase_name(*phase), millis(*d)))))
-                        .child(strip(phase_color(*phase, response.status, cx)))
-                });
-                row.gap_4()
-                    .child(h_flex().flex_1().min_w_0().gap(px(3.)).children(segments))
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.foreground).child(format!("{} ms", millis(response.total()))))
-            }
-        };
-        Some(content.with_animation("appear", Animation::new(Duration::from_millis(180)), |e, t| e.opacity(t)).into_any_element())
     }
 
     fn request_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -700,7 +664,7 @@ impl Roundtrip {
                         this.touch(cx);
                     })))
             }))
-            .child(h_flex().p_2().gap_1().child(Button::new("add").ghost().small().icon(IconName::Plus).label(match kind {
+            .child(h_flex().py_2().pl(px(2.)).gap_1().child(Button::new("add").ghost().small().icon(IconName::Plus).label(match kind {
                 Rows::Params => t("添加参数"),
                 Rows::Headers => t("添加请求头"),
                 Rows::Form => t("添加字段"),
@@ -749,7 +713,7 @@ impl Roundtrip {
                         this.touch(cx);
                     })))
             }))
-            .child(h_flex().p_2().child(Button::new("add-assert").ghost().small().icon(IconName::Plus).label(t("添加断言")).on_click(cx.listener(|this, _, window, cx| {
+            .child(h_flex().py_2().pl(px(2.)).child(Button::new("add-assert").ghost().small().icon(IconName::Plus).label(t("添加断言")).on_click(cx.listener(|this, _, window, cx| {
                 let row = this.assert_row(&Assert { source: "status".into(), op: Op::Eq, expect: "200".into() }, window, cx);
                 this.asserts.push(row);
                 this.touch(cx);
@@ -787,7 +751,7 @@ impl Roundtrip {
                         this.touch(cx);
                     })))
             }))
-            .child(h_flex().p_2().child(Button::new("add-extract").ghost().small().icon(IconName::Plus).label(t("添加提取规则")).on_click(cx.listener(|this, _, window, cx| {
+            .child(h_flex().py_2().pl(px(2.)).child(Button::new("add-extract").ghost().small().icon(IconName::Plus).label(t("添加提取规则")).on_click(cx.listener(|this, _, window, cx| {
                 let row = this.extract_row(&Extract { name: "token".into(), source: "$.token".into() }, window, cx);
                 row.source.update(cx, |s, cx| s.focus(window, cx));
                 this.extracts.push(row);
@@ -851,7 +815,7 @@ impl Roundtrip {
             .p_4()
             .gap_4()
             .max_w(px(460.))
-            .child(h_flex().child(TabBar::new("auth-kind").segmented().small().selected_index(self.auth as usize).children(kinds).on_click(cx.listener(|this, ix: &usize, _, cx| {
+            .child(h_flex().child(segments("auth-kind", self.auth as usize, kinds, cx).small().on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.auth = AuthKind::ALL[*ix];
                 this.touch(cx);
             }))))

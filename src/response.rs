@@ -10,10 +10,11 @@ use crate::{
     lines::{self, Index, Lines},
     model::{Op, Protocol, is_secret, plain},
     request::{phase_color, phase_name},
-    shell::{Route, empty, header, millis, panel, scene, send_keys, status_color, toast, toast_with},
+    shell::{Route, elapsed, empty, header, panel, scene, segments, send_keys, status_color, toast, toast_with},
 };
 use gpui_kit::{
     assets::IconName as Glyph,
+    base::SelectableText,
     component::{
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
@@ -544,7 +545,7 @@ impl Roundtrip {
             .child(div().flex_1().min_h_0().font(self.code_font(cx)).text_size(px(self.settings.code.size)).child(content))
     }
 
-    pub fn response_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn response_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.current.unwrap_or_default();
         let protocol = self.endpoint().map(|e| e.protocol).unwrap_or_default();
         let frame = panel(cx).size_full().flex().flex_col().children(self.past_bar(cx));
@@ -576,6 +577,9 @@ impl Roundtrip {
         let response = &outcome.response;
         let events = self.past_visit().is_none() && self.streams.contains_key(&id);
         let color = status_color(response.status, cx);
+        // 窗口窄的时候只留状态码和耗时，给左边的标签让位置
+        let wide = window.viewport_size().width >= px(1100.);
+        let status = if wide { format!("{} {}", response.status, response.reason) } else { response.status.to_string() };
         let muted = cx.theme().muted_foreground;
         let passed = outcome.checks.iter().filter(|(_, c)| c.ok).count();
         let checks: SharedString = if outcome.checks.is_empty() { t("断言") } else { format!("{} {passed}/{}", t("断言"), outcome.checks.len()).into() };
@@ -588,7 +592,7 @@ impl Roundtrip {
         let content = match self.res_tab {
             ResTab::Body if events => self.stream_view(id, protocol, cx).into_any_element(),
             ResTab::Body => self.body_view(outcome, cx).into_any_element(),
-            ResTab::Headers => list("response-headers", response.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)), cx).into_any_element(),
+            ResTab::Headers => list("response-headers", response.headers.iter().enumerate().map(|(ix, (k, v))| pair_row(ix, k.clone(), v.clone(), cx)), cx).into_any_element(),
             ResTab::Request => self.sent_view(outcome, cx).into_any_element(),
             ResTab::Asserts if events => empty(t("事件流不检查断言"), t("断言要等响应收完才能检查。"), cx).into_any_element(),
             ResTab::Asserts if outcome.checks.is_empty() && outcome.extracted.is_empty() => empty(t("还没有断言"), t("在左侧“断言”里添加，每次发送都会自动检查。"), cx).into_any_element(),
@@ -627,30 +631,40 @@ impl Roundtrip {
                                 .rounded_full()
                                 .bg(color.opacity(0.12))
                                 .child(div().size(px(7.)).rounded_full().bg(color))
-                                .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(format!("{} {}", response.status, response.reason))),
+                                .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(status)),
                         )
-                        .when(!events, |e| e.child(div().text_color(muted).child(size_text(response.body.len())))),
+                        .child(div().text_color(muted).child(elapsed(response.total())))
+                        .when(wide && !events, |e| e.child(div().text_color(muted).child(size_text(response.body.len())))),
                 ),
             )
             .child(div().flex_1().min_h_0().child(content))
     }
 
     /// 变量替换以后真正发出去的内容，包括自动补上的请求头。
-    fn sent_view(&self, outcome: &Outcome, cx: &App) -> impl IntoElement {
+    fn sent_view(&self, outcome: &Outcome, cx: &mut Context<Self>) -> impl IntoElement {
         let (sent, hops, muted): (&Sent, _, _) = (&outcome.sent, &outcome.hops, cx.theme().muted_foreground);
-        let hops = hops.iter().map(|hop| row(cx).child(div().text_color(cx.theme().yellow).child(hop.status.to_string())).child(div().flex_1().min_w_0().child(format!("{} {}", hop.method, hop.url))).child(div().text_color(muted).child(format!("{} ms", millis(hop.time)))));
+        let hops = hops.iter().enumerate().map(|(ix, hop)| row(cx).child(div().text_color(cx.theme().yellow).child(hop.status.to_string())).child(div().flex_1().min_w_0().child(selectable(("hop", ix), format!("{} {}", hop.method, hop.url)))).child(div().text_color(muted).child(elapsed(hop.time))));
         let hops: Vec<_> = hops.collect();
         let body: String = sent.body.chars().take(20_000).collect();
         let clipped = body.len() < sent.body.len();
+        // 界面上只显示开头，复制的是完整内容
+        let copy = Button::new("copy-sent-body").ghost().xsmall().icon(IconName::Copy).label(t("复制请求体")).on_click(cx.listener(|this, _, window, cx| {
+            if let Some(outcome) = this.done() {
+                this.copy(outcome.sent.body.clone(), "已复制请求体", window, cx);
+            }
+        }));
         v_flex()
             .id("sent-request")
+            .focusable()
             .size_full()
             .overflow_y_scroll()
             .font_family(cx.theme().mono_font_family.clone())
             .when(!hops.is_empty(), |e| e.child(row(cx).text_color(muted).child(tf("经过 {} 次重定向", &[&hops.len().to_string()]))).children(hops).child(row(cx).text_color(muted).child(t("最后发出的请求"))))
-            .child(row(cx).child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(sent.line.clone())))
-            .children(sent.headers.iter().map(|(k, v)| pair_row(k.clone(), v.clone(), cx)))
-            .when(!body.is_empty(), |e| e.child(div().flex_shrink_0().px_3().py_2().child(body)))
+            .child(row(cx).child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(selectable("line", sent.line.clone()))))
+            .children(sent.headers.iter().enumerate().map(|(ix, (k, v))| pair_row(ix, k.clone(), v.clone(), cx)))
+            .when(!body.is_empty(), |e| {
+                e.child(h_flex().flex_shrink_0().px_3().pt_2().justify_between().child(div().text_color(muted).child(t("请求体"))).child(copy)).child(div().flex_shrink_0().px_3().py_2().child(selectable("body", body)))
+            })
             .when(clipped, |e| e.child(div().px_3().pb_2().text_color(cx.theme().muted_foreground).child(t("内容较长，只显示开头"))))
     }
 
@@ -667,7 +681,7 @@ impl Roundtrip {
             BodyView::Hex => t("十六进制"),
             BodyView::Image => t("图片"),
         });
-        let bar = TabBar::new("views").segmented().small().selected_index(list.iter().position(|v| *v == self.view).unwrap_or(0)).children(names.collect::<Vec<_>>()).on_click(cx.listener(move |this, ix: &usize, window, cx| {
+        let bar = segments("views", list.iter().position(|v| *v == self.view).unwrap_or(0), names, cx).small().on_click(cx.listener(move |this, ix: &usize, window, cx| {
             this.view = list[*ix];
             this.show_response(window, cx);
             cx.notify();
@@ -761,7 +775,7 @@ impl Roundtrip {
                 let share = d.as_secs_f32() / total;
                 let bar = div().absolute().h_full().rounded_full().left(relative(start.min(0.995))).w(relative(share.max(0.005))).bg(phase_color(*phase, response.status, cx));
                 start += share;
-                line(phase_name(*phase), Some(bar), format!("{} ms", millis(*d)))
+                line(phase_name(*phase), Some(bar), elapsed(*d))
             })
             .collect();
         // 新建的连接至少会有建立连接这一段
@@ -774,7 +788,7 @@ impl Roundtrip {
         } else {
             None
         };
-        v_flex().p_4().gap_3().children(rows).children(note.map(|note| div().text_color(cx.theme().muted_foreground).child(note))).child(line(t("合计"), None, format!("{} ms", millis(response.total()))).font_weight(FontWeight::SEMIBOLD))
+        v_flex().p_4().gap_3().children(rows).children(note.map(|note| div().text_color(cx.theme().muted_foreground).child(note))).child(line(t("合计"), None, elapsed(response.total())).font_weight(FontWeight::SEMIBOLD))
     }
 
     fn stream_view(&self, id: usize, protocol: Protocol, cx: &mut Context<Self>) -> impl IntoElement {
@@ -881,7 +895,7 @@ impl Roundtrip {
                 h_flex()
                     .justify_between()
                     .when(json, |e| {
-                        e.child(TabBar::new(("message-view", key)).segmented().small().selected_index(message.raw as usize).children([t("格式化"), t("原文")]).on_click(cx.listener(move |this, ix: &usize, window, cx| {
+                        e.child(segments(("message-view", key), message.raw as usize, [t("格式化"), t("原文")], cx).small().on_click(cx.listener(move |this, ix: &usize, window, cx| {
                             let raw = *ix == 1;
                             this.edit_message(key, |m| m.raw = raw, window, cx);
                         })))
@@ -975,12 +989,20 @@ fn row(cx: &App) -> Div {
     h_flex().items_start().px_3().py_2().gap_3().border_b_1().border_color(cx.theme().border)
 }
 
-fn pair_row(name: String, value: String, cx: &App) -> Div {
-    row(cx).child(div().w(px(160.)).flex_shrink_0().text_color(cx.theme().muted_foreground).child(name)).child(div().flex_1().min_w_0().child(value))
+fn pair_row(ix: usize, name: String, value: String, cx: &App) -> Div {
+    row(cx)
+        .child(div().w(px(160.)).flex_shrink_0().text_color(cx.theme().muted_foreground).child(selectable(("name", ix), name)))
+        .child(div().flex_1().min_w_0().child(selectable(("value", ix), value)))
+}
+
+/// 可以用鼠标选中、按快捷键复制的文字；跨行选中时按画出来的先后排列。
+fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
+    div().cursor_text().child(SelectableText::new(id, text).in_paint_order())
 }
 
 fn list(id: &'static str, rows: impl Iterator<Item = Div>, cx: &App) -> impl IntoElement {
-    v_flex().id(id).size_full().overflow_y_scroll().font_family(cx.theme().mono_font_family.clone()).children(rows.collect::<Vec<_>>())
+    // 点内容时接过焦点，不然焦点留在标签上，按复制快捷键会给标签画出焦点框
+    v_flex().id(id).focusable().size_full().overflow_y_scroll().font_family(cx.theme().mono_font_family.clone()).children(rows.collect::<Vec<_>>())
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ impl Roundtrip {
         self.filter.update(cx, |s, cx| s.set_value("", window, cx));
         let page = self.page;
         self.enter_workspace(window, cx);
-        self.page = page;
+        self.go(page, cx);
         self.touch(cx);
     }
 

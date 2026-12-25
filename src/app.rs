@@ -543,9 +543,9 @@ impl Roundtrip {
         cx.notify();
     }
 
-    /// 目录的选中行跟着当前接口走。接口在收起的分组里就不选，免得把分组又撑开。
+    /// 目录的选中行跟着当前接口走，在别的页面就不选。接口在收起的分组里也不选，免得把分组又撑开。
     pub fn mark_tree(&mut self, cx: &mut Context<Self>) {
-        let item = self.current.map(|id| SharedString::from(id.to_string()));
+        let item = self.current.filter(|_| self.page == Page::Request).map(|id| SharedString::from(id.to_string()));
         self.tree.update(cx, |tree, cx| {
             let ix = item.and_then(|item| tree.index_of(&item));
             tree.set_selected_index(ix, cx);
@@ -783,6 +783,7 @@ impl Roundtrip {
             self.open.push(id);
         }
         self.page = Page::Request;
+        self.mark_tree(cx);
         if self.current != Some(id) {
             if self.current.is_some() {
                 self.flush(cx);

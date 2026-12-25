@@ -5,7 +5,7 @@ use crate::{
     cookies,
     i18n::{t, tf, tr},
     model::{Vars, is_secret},
-    shell::{badge, millis, page_head, toast},
+    shell::{badge, elapsed, page_head, segments, toast},
     store::Env,
 };
 use gpui_kit::{
@@ -15,7 +15,6 @@ use gpui_kit::{
         checkbox::Checkbox,
         dialog::DialogButtonProps,
         input::{Input, InputState},
-        tab::TabBar,
         *,
     },
     prelude::FluentBuilder as _,
@@ -94,7 +93,7 @@ impl Roundtrip {
                     _ => tf("{} 条", &[&count.to_string()]),
                 }))
                 .child(h_flex().w(px(150.)).gap_2().when_some(result.filter(|r| !r.total.is_zero()), |e, r| {
-                    e.child(div().h(px(5.)).w(px((r.total.as_secs_f32() / slowest * 72.).max(2.))).rounded_full().bg(cx.theme().link)).child(format!("{} ms", millis(r.total)))
+                    e.child(div().h(px(5.)).w(px((r.total.as_secs_f32() / slowest * 72.).max(2.))).rounded_full().bg(cx.theme().link)).child(elapsed(r.total))
                 }))
                 .child(div().flex_1().min_w_0().text_color(color).child(text))
         });
@@ -164,7 +163,7 @@ impl Roundtrip {
             .child(t("请求里写 {{变量名}}，发送时换成当前环境里的值。比如测试和生产的地址不同，就各建一个环境，切换后同一个请求发到不同的地址。"))
             .child(t("名称里带 token、password、secret、key 的值存进系统钥匙串，不写入文件。"));
         let names: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
-        let envs = TabBar::new("env-tabs").segmented().max_w_full().selected_index(current).children(names).on_click(cx.listener(|this, ix: &usize, window, cx| this.set_env(*ix, window, cx)));
+        let envs = segments("env-tabs", current, names, cx).max_w_full().on_click(cx.listener(|this, ix: &usize, window, cx| this.set_env(*ix, window, cx)));
         let bar = h_flex()
             .px_6()
             .pb_3()
@@ -174,7 +173,7 @@ impl Roundtrip {
             .child(div().min_w_0().child(envs))
             .child(Button::new("edit-env").ghost().small().icon(Glyph::Pencil).tooltip(t("重命名环境")).on_click(cx.listener(move |this, _, window, cx| this.env_dialog(Some(current), window, cx))))
             .when(many || !self.env_rows.is_empty(), |e| e.child(Button::new("drop-env").ghost().small().icon(IconName::Close).tooltip(t("删除环境")).on_click(cx.listener(move |this, _, window, cx| this.drop_env(current, window, cx)))))
-            .child(Button::new("add-env").outline().small().label(t("添加环境")).on_click(cx.listener(|this, _, window, cx| this.env_dialog(None, window, cx))));
+            .child(Button::new("add-env").ghost().small().icon(IconName::Plus).label(t("添加环境")).on_click(cx.listener(|this, _, window, cx| this.env_dialog(None, window, cx))));
         let row = || h_flex().px_6().py(px(6.)).gap_3().border_b_1().border_color(line).flex_shrink_0();
         let name_cell = || div().w(px(200.)).flex_shrink_0();
         let value_cell = || div().flex_1().min_w_0().max_w(px(560.));
@@ -198,7 +197,7 @@ impl Roundtrip {
                 .child(Button::new(("drop-var", id)).ghost().xsmall().icon(IconName::Close).tooltip(drop_tip.clone()).on_click(cx.listener(move |this, _, _, cx| this.drop_var(id, cx))))
         });
         let rows: Vec<_> = rows.collect();
-        let adding = h_flex().px_6().py_2().flex_shrink_0().child(Button::new("add-var").outline().small().icon(IconName::Plus).label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
+        let adding = h_flex().pl(px(16.)).py_2().flex_shrink_0().child(Button::new("add-var").ghost().small().icon(IconName::Plus).label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
         v_flex().size_full().child(page_head(t("环境变量"), hint, cx)).child(bar).child(
             v_flex().id("envs").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.env_scroll).child(titles).children(rows).child(adding),
         )

@@ -6,7 +6,7 @@ use crate::{
     response::json_colors,
     net::{self, Proxy},
     secrets::Secrets,
-    shell::{page_head, toast},
+    shell::{page_head, segments, toast},
     store::{FontPrefs, Lang, Mode, PROXY_KEY, ProxyMode, Settings},
     theme,
 };
@@ -18,7 +18,6 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
         slider::{Slider, SliderEvent, SliderState},
-        tab::TabBar,
         *,
     },
     prelude::FluentBuilder as _,
@@ -161,7 +160,7 @@ impl Roundtrip {
 
     fn proxy_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (net, prefs, muted) = (&self.settings.network, &self.prefs, cx.theme().muted_foreground);
-        let modes = TabBar::new("proxy").segmented().small().selected_index(net.proxy as usize).children([t("跟随系统"), t("手动填写"), t("不用代理")]).on_click(cx.listener(|this, ix: &usize, window, cx| this.set_proxy([ProxyMode::System, ProxyMode::Manual, ProxyMode::Off][*ix], window, cx)));
+        let modes = segments("proxy", net.proxy as usize, [t("跟随系统"), t("手动填写"), t("不用代理")], cx).small().on_click(cx.listener(|this, ix: &usize, window, cx| this.set_proxy([ProxyMode::System, ProxyMode::Manual, ProxyMode::Off][*ix], window, cx)));
         let field = |name: SharedString, state: &Entity<InputState>| h_flex().gap_3().child(div().w(px(88.)).flex_shrink_0().text_color(muted).child(name.clone())).child(div().w(px(300.)).child(Input::new(state).small().aria_label(name)));
         let wrong = (net.proxy == ProxyMode::Manual && !net.address.is_empty()).then(|| Proxy::parse(&net.address).err()).flatten();
         v_flex().gap_3().child(h_flex().child(modes)).map(|e| match net.proxy {
@@ -290,8 +289,8 @@ impl Roundtrip {
     pub fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let s = &self.settings;
-        let langs = TabBar::new("lang").segmented().small().selected_index(s.lang as usize).children(["简体中文", "English"]).on_click(cx.listener(|this, ix: &usize, window, cx| this.set_lang([Lang::Zh, Lang::En][*ix], window, cx)));
-        let modes = TabBar::new("mode").segmented().small().selected_index(s.mode as usize).children([t("跟随系统"), t("浅色"), t("深色")]).on_click(cx.listener(|this, ix: &usize, _, cx| {
+        let langs = segments("lang", s.lang as usize, ["简体中文", "English"], cx).small().on_click(cx.listener(|this, ix: &usize, window, cx| this.set_lang([Lang::Zh, Lang::En][*ix], window, cx)));
+        let modes = segments("mode", s.mode as usize, [t("跟随系统"), t("浅色"), t("深色")], cx).small().on_click(cx.listener(|this, ix: &usize, _, cx| {
             this.settings.mode = [Mode::System, Mode::Light, Mode::Dark][*ix];
             this.restyle(cx);
         }));
@@ -356,7 +355,7 @@ impl Roundtrip {
             ));
         v_flex()
             .size_full()
-            .child(page_head(t("设置"), t("改动立即生效"), cx).child(Button::new("reset").outline().label(t("恢复默认外观")).on_click(cx.listener(|this, _, window, cx| this.reset_prefs(window, cx)))))
+            .child(page_head(t("设置"), t("改动立即生效"), cx).max_w(px(900.)).child(Button::new("reset").outline().label(t("恢复默认外观")).on_click(cx.listener(|this, _, window, cx| this.reset_prefs(window, cx)))))
             .child(div().id("settings").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.prefs.scroll).child(sections))
     }
 
@@ -372,7 +371,7 @@ impl Roundtrip {
                 .role(Role::Button)
                 .aria_label(format!("{} {}", if dark { t("深色配色") } else { t("浅色配色") }, t(name)))
                 .gap_1()
-                .w(px(112.))
+                .w(px(132.))
                 .cursor_pointer()
                 .child(
                     div().p(px(2.)).rounded(px(11.)).border_2().border_color(if chosen { cx.theme().link } else { gpui_kit::transparent_black() }).child(
@@ -381,7 +380,7 @@ impl Roundtrip {
                         ),
                     ),
                 )
-                .child(div().px_1().when(chosen, |e| e.font_weight(FontWeight::SEMIBOLD)).child(t(name)))
+                .child(div().px(px(2.)).truncate().text_size(px(self.settings.ui.size - 1.)).child(t(name)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_scheme(name, dark, cx)))
         }))
     }
@@ -390,7 +389,7 @@ impl Roundtrip {
         let prefs = if ix == 0 { &self.settings.ui } else { &self.settings.code };
         let muted = cx.theme().muted_foreground;
         let has = |name: &str| self.fonts.iter().any(|f| f.eq_ignore_ascii_case(name));
-        let label = |text: SharedString| div().w(px(72.)).flex_shrink_0().pt(px(5.)).text_color(muted).child(text);
+        let label = |text: SharedString| h_flex().w(px(72.)).flex_shrink_0().text_color(muted).child(text);
         let select = |state: &Entity<FontSelect>, name: SharedString, hint: SharedString| Select::new(state).small().placeholder(hint).search_placeholder(t("搜索字体")).accessibility_label(name);
         let main = if prefs.main.is_empty() { t("系统默认") } else { prefs.main.clone().into() };
         let chips = prefs.fallbacks.iter().enumerate().map(|(at, name)| {
@@ -430,15 +429,15 @@ impl Roundtrip {
             .gap_3()
             .child(
                 line()
-                    .child(label(t("主字体")))
+                    .child(label(t("主字体")).h(CONTROL))
                     .child(div().w(px(230.)).child(select(&self.prefs.main[ix], t("主字体"), main).cleanable(true)))
-                    .when(!prefs.main.is_empty() && !has(&prefs.main), |e| e.child(div().pt(px(5.)).text_color(cx.theme().yellow).child(t("本机没有，会用回退字体")))),
+                    .when(!prefs.main.is_empty() && !has(&prefs.main), |e| e.child(h_flex().h(CONTROL).text_color(cx.theme().yellow).child(t("本机没有，会用回退字体")))),
             )
-            .child(line().child(label(t("回退字体"))).child(h_flex().flex_1().min_w_0().flex_wrap().gap_2().children(chips).child(div().w(px(180.)).child(select(&self.prefs.add[ix], t("添加字体"), t("添加字体"))))))
+            .child(line().child(label(t("回退字体")).h(px(28.))).child(h_flex().flex_1().min_w_0().flex_wrap().gap_2().children(chips).child(div().w(px(180.)).child(select(&self.prefs.add[ix], t("添加字体"), t("添加字体"))))))
             .child(
                 line()
                     .items_center()
-                    .child(label(t("字号")).pt_0())
+                    .child(label(t("字号")))
                     .child(div().w(px(150.)).child(Slider::new(&self.prefs.size[ix]).accessibility_label(t("字号"))))
                     .child(format!("{} px", prefs.size))
                     .when(ix == 1, |e| {
@@ -452,7 +451,10 @@ impl Roundtrip {
     }
 }
 
+/// 小号控件的高度；左边的标题用同样的高度，才能和控件对齐。
+const CONTROL: Rems = Rems(1.5);
+
 fn section(title: SharedString, content: impl IntoElement, cx: &App) -> impl IntoElement {
-    h_flex().items_start().py_5().gap_6().border_t_1().border_color(cx.theme().border).child(div().w(px(110.)).flex_shrink_0().pt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().flex_1().min_w_0().child(content))
+    h_flex().items_start().py_5().gap_6().border_t_1().border_color(cx.theme().border).child(h_flex().w(px(110.)).min_h(CONTROL).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().flex_1().min_w_0().child(content))
 }
 

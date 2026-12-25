@@ -112,6 +112,26 @@ pub fn selected(theme: &Theme) -> Hsla {
     theme.sidebar.blend(theme.list_active)
 }
 
+fn luminance(color: Hsla) -> f32 {
+    let c = Rgba::from(color);
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+/// 小字用的颜色：色相不变，和底色分不清时往深（浅色主题）或往亮（深色主题）调。
+pub fn legible(color: Hsla, ground: Hsla, dark: bool) -> Hsla {
+    let base = luminance(ground);
+    let mut out = color;
+    for _ in 0..50 {
+        let own = luminance(out);
+        if (own.max(base) + 0.05) / (own.min(base) + 0.05) >= 4.5 {
+            break;
+        }
+        out.l = (out.l + if dark { 0.02 } else { -0.02 }).clamp(0., 1.);
+    }
+    out
+}
+
 pub fn hex(text: &str) -> Hsla {
     Rgba::try_from(text).map(Hsla::from).unwrap_or(gpui_kit::black())
 }
@@ -194,6 +214,11 @@ pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
         (config.radius, config.radius_lg) = (Some(8), Some(12));
         // 选中项统一用中性灰，不带色相，请求方法的彩色标记放上去才不会变脏
         config.colors.list_active = Some(if dark { "#ffffff21" } else { "#00000017" }.into());
+        // 行号那一列用编辑器自己的底色，和面板不一样就会露出一条
+        let ground = sample(&config)[1];
+        if let Some(style) = &mut config.highlight {
+            style.editor_background = Some(ground);
+        }
         Rc::new(config)
     };
     let (light, dark) = (build(&settings.light, false), build(&settings.dark, true));

@@ -98,6 +98,7 @@
 已复制=Copied
 已复制，变量已替换成当前环境的值=Copied with the current environment's values
 已复制响应体=Response body copied
+已复制请求体=Request body copied
 请求地址=Request URL
 发送=Send
 连接=Connect
@@ -169,6 +170,7 @@
 复用了已有的连接，没有查找主机和建立连接的耗时。=An existing connection was reused, so there was no lookup or connection time.
 保存到本地=Save to disk
 复制响应体=Copy body
+复制请求体=Copy request body
 已保存，点击打开所在位置=Saved. Click to show it in its folder
 保存失败：{}=Could not save: {}
 还没有消息=No messages yet
