@@ -1,6 +1,6 @@
 [package]
 name = "roundtrip"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "用 GPUI Kit 写的本地 API 客户端"
 
