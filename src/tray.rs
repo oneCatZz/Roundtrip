@@ -111,6 +111,11 @@ fn hide() -> bool {
     tray().is_some_and(|tray| tray.shown.get() && post(tray.window, HIDE))
 }
 
+/// 主窗口是不是最小化了。
+pub fn minimized() -> bool {
+    tray().is_some_and(|tray| unsafe { IsIconic(tray.main) }.as_bool())
+}
+
 fn remove() {
     if let Some(tray) = tray().filter(|tray| tray.shown.replace(false)) {
         unsafe {

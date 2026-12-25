@@ -293,7 +293,7 @@ impl Roundtrip {
             state.update(cx, |s, cx| {
                 s.lsp_mut().completion_provider = Some(completer.clone());
                 s.lsp_mut().hover_provider = Some(completer);
-                s.lsp_mut().completion_menu.max_width = px(320.);
+                s.lsp_mut().completion_menu.max_width = px(640.);
                 s.create_decorations_collection(vec![], cx)
             })
         });
@@ -360,6 +360,7 @@ impl Roundtrip {
                 theme::apply(&this.settings, &this.fonts, cx);
                 cx.notify();
             }),
+            cx.observe_window_bounds(window, |this, window, cx| this.keep_frame(window, cx)),
             cx.on_app_quit(|this, cx| {
                 this.settle_vars(cx);
                 this.flush(cx);
@@ -549,6 +550,24 @@ impl Roundtrip {
             let ix = item.and_then(|item| tree.index_of(&item));
             tree.set_selected_index(ix, cx);
         });
+    }
+
+    /// 记住窗口的位置和大小，下次启动照着打开。
+    fn keep_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 最小化的途中查到的总是“没有最大化”，不能记
+        #[cfg(windows)]
+        if crate::tray::minimized() {
+            return;
+        }
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+        };
+        let frame = store::Frame { x: bounds.origin.x.into(), y: bounds.origin.y.into(), width: bounds.size.width.into(), height: bounds.size.height.into(), maximized };
+        if self.settings.window != Some(frame) {
+            self.settings.window = Some(frame);
+            self.touch(cx);
+        }
     }
 
     // ---- 编辑 ----

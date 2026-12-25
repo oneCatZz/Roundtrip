@@ -51,6 +51,22 @@ impl AssetSource for AppAssets {
     }
 }
 
+/// 照上次的位置和大小打开。那个显示器不在了，或者放不下了，就保留大小放到中间。
+fn placement(last: Option<store::Frame>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let Some(last) = last else { return (WindowBounds::centered(None, size(px(1240.), px(780.)), cx), None) };
+    let mut bounds = Bounds { origin: point(px(last.x), px(last.y)), size: size(px(last.width), px(last.height)) };
+    let display = cx.displays().into_iter().find(|d| d.bounds().contains(&bounds.center()));
+    let id = display.as_ref().map(|d| d.id());
+    let fits = display.is_some_and(|d| {
+        let room = d.visible_bounds().size;
+        bounds.size.width <= room.width && bounds.size.height <= room.height
+    });
+    if !fits {
+        bounds = Bounds::centered(id, bounds.size, cx);
+    }
+    (if last.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }, id)
+}
+
 fn main() {
     // 单独指定了配置目录的，算另一份，可以同时开
     #[cfg(windows)]
@@ -88,8 +104,10 @@ fn main() {
         })
         .detach();
 
+        let (bounds, display_id) = placement(settings.window, cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(780.)), cx)),
+            window_bounds: Some(bounds),
+            display_id,
             window_min_size: Some(size(px(820.), px(520.))),
             // 标题栏比组件默认的高，红绿灯要往下挪才和旁边的按钮对齐
             titlebar: Some(TitlebarOptions { traffic_light_position: Some(point(px(13.), px(14.))), ..TitleBar::title_bar_options() }),

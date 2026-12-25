@@ -108,6 +108,16 @@ impl Default for Network {
 /// 代理密码在钥匙串里的名字。
 pub const PROXY_KEY: &str = "proxy|password";
 
+/// 窗口上次的位置和大小；最大化时记的是还原以后的。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -119,6 +129,7 @@ pub struct Settings {
     pub ui: FontPrefs,
     pub code: FontPrefs,
     pub ligatures: bool,
+    pub window: Option<Frame>,
     pub network: Network,
     pub projects: Vec<Project>,
     /// 当前项目的文件夹。下面几项也是当前项目的，切走时才存进 `projects`。
@@ -144,6 +155,7 @@ impl Default for Settings {
             ui: FontPrefs { fallbacks: list(&["PingFang SC", "Microsoft YaHei UI", "Noto Sans SC"]), ..Default::default() },
             code: FontPrefs { fallbacks: list(&["Menlo", "Consolas", "Noto Sans SC"]), ..Default::default() },
             ligatures: true,
+            window: None,
             network: Network::default(),
             projects: vec![],
             workspace: dirs::home_dir().unwrap_or_default().join("Roundtrip"),

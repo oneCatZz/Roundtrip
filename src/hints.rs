@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Documentation, Hover, HoverContents, MarkedString, TextEdit};
+use lsp_types::{CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Hover, HoverContents, MarkedString, TextEdit};
 use std::{ops::Range, rc::Rc};
 
 // ---- 已经写好的 {{名称}} ----
@@ -194,16 +194,26 @@ impl CompletionProvider for Completer {
                 let field = query && this.loaded == Protocol::Graphql && !spot.braces && !spot.quoted;
                 if field { vec![] } else { offer(&spot, &this.vars()) }
             });
-            let items = list.unwrap_or_default().into_iter().map(|hint| CompletionItem {
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: hint.text })),
-                // 决定名字开头有几个字标出来
-                filter_text: Some(spot.word.clone()),
-                label: hint.name,
-                detail: Some(if hint.kind == Kind::Function { t("函数") } else { t("变量") }.to_string()),
-                documentation: Some(Documentation::String(code(&hint.detail))),
-                ..Default::default()
-            });
-            Ok(CompletionResponse::Array(items.collect()))
+            let mut items: Vec<CompletionItem> = list
+                .unwrap_or_default()
+                .into_iter()
+                .map(|hint| CompletionItem {
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit { range, new_text: hint.text })),
+                    // 决定名字开头有几个字标出来
+                    filter_text: Some(spot.word.clone()),
+                    label: hint.name,
+                    detail: Some(format!("{}   {}", brief(&hint.detail), if hint.kind == Kind::Function { t("函数") } else { t("变量") })),
+                    ..Default::default()
+                })
+                .collect();
+            // 菜单按字节数最多的一项定宽，中文字节多却不一定最宽；给真正最宽的补几个空格，免得它换行
+            let bytes = |item: &CompletionItem| item.label.len() + item.detail.as_ref().map_or(0, |d| d.len());
+            let most = items.iter().map(bytes).max().unwrap_or_default();
+            if let Some(widest) = items.iter_mut().max_by_key(|item| columns(&item.label) + item.detail.as_ref().map_or(0, |d| columns(d))) {
+                let short = most - bytes(widest);
+                widest.label.push_str(&" ".repeat(short + 2));
+            }
+            Ok(CompletionResponse::Array(items))
         })
     }
 
@@ -224,6 +234,26 @@ impl HoverProvider for Completer {
             Ok(Some(Hover { contents: HoverContents::Scalar(MarkedString::String(code(&about))), range: Some(range) }))
         })
     }
+}
+
+/// 大概占几列，中文算两列。
+fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// 菜单里放得下的一行，最多 60 列；完整的内容选中以后放上鼠标看。
+fn brief(text: &str) -> String {
+    let mut out = String::new();
+    let mut width = 0;
+    for c in text.chars().map(|c| if c.is_control() { ' ' } else { c }) {
+        width += if c.is_ascii() { 1 } else { 2 };
+        if width > 60 {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// 编辑器的提示框按 Markdown 显示，包成代码才会原样显示。
@@ -294,7 +324,7 @@ impl Place {
         let hint = |name: &str, detail: String| Hint { kind: Kind::Common, name: name.into(), detail, text: name.into(), range: 0..typed.len(), typed: word.chars().count() };
         let all: Vec<Hint> = match self {
             Self::HeaderName => HEADERS.iter().map(|(name, about, _)| hint(name, t(*about).to_string())).collect(),
-            Self::HeaderValue(name) => values(&name.read(cx).value()).into_iter().map(|value| hint(value, String::new())).collect(),
+            Self::HeaderValue(name) => values(&name.read(cx).value()).into_iter().map(|value| hint(value, if value.len() > 24 { value.into() } else { String::new() })).collect(),
             _ => vec![],
         };
         let exact = |h: &Hint| h.name.trim().eq_ignore_ascii_case(word);
@@ -362,16 +392,29 @@ impl ListDelegate for Picks {
         let marks = if typed == 0 { vec![] } else { vec![(0..typed, underline)] };
         let mono = theme.mono_font_family.clone();
         let name = div().font_family(mono.clone()).child(StyledText::new(hint.name.clone()).with_highlights(marks));
-        // 常用的值可能很长，又没有说明，就让它自己截断
-        let name = if hint.detail.is_empty() { name.flex_1().min_w_0().truncate() } else { name.flex_shrink_0() };
+        // 列表和输入框一样宽。地址和密钥的输入框够宽，内容跟在名称后面；表格里的放不下，选中时显示在旁边
+        let wide = matches!(self.place, Place::Url | Place::Secret);
+        let name = if wide { name.flex_shrink_0() } else { name.flex_1().min_w_0().truncate() };
+        let aside = (!wide && self.selected == Some(ix) && !hint.detail.is_empty()).then(|| aside(hint.detail.clone()));
         let row = h_flex()
             .w_full()
             .gap_2()
             .when(kind.is_some(), |e| e.child(div().flex_shrink_0().italic().font_family(mono).text_color(color).child(sign)))
             .child(name)
-            .when(!hint.detail.is_empty(), |e| e.child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(hint.detail.replace(['\r', '\n'], " "))))
-            .children(kind.map(|kind| div().flex_shrink_0().italic().text_color(theme.muted_foreground).child(kind)));
-        Some(ListItem::new(ix.row).child(row))
+            .when(wide, |e| e.child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(hint.detail.replace(['\r', '\n'], " "))))
+            .children(kind.map(|kind| div().flex_shrink_0().italic().text_color(theme.muted_foreground).child(kind)))
+            .children(aside);
+        let item = ListItem::new(ix.row).child(row);
+        if wide {
+            return Some(item);
+        }
+        // 鼠标移到哪一项就选中哪一项，好看到它的内容
+        Some(item.on_mouse_enter(cx.listener(move |list, _, window, cx| {
+            if list.selected_index() != Some(ix) {
+                list.set_selected_index(Some(ix), window, cx);
+                cx.notify();
+            }
+        })))
     }
 
     fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
@@ -386,4 +429,34 @@ impl ListDelegate for Picks {
             s.replace(text, window, cx);
         });
     }
+}
+
+/// 选中的那一项旁边的内容，宽度跟着内容走；右边放不下就放到左边。
+fn aside(text: String) -> impl IntoElement {
+    canvas(
+        move |row, window, cx| {
+            let theme = cx.theme();
+            let panel = div()
+                .max_w(px(360.))
+                .px_2()
+                .py_1()
+                .bg(theme.popover)
+                .text_color(theme.popover_foreground)
+                .border_1()
+                .border_color(theme.border)
+                .rounded(theme.radius)
+                .shadow_md()
+                .child(text);
+            // 让开列表自己的内边距
+            let place = anchored().attach(row, Anchor::TopRight).anchor(Anchor::TopLeft).offset(point(px(22.), px(-4.))).snap_to_window_with_margin(px(8.));
+            let mut panel = deferred(place.child(panel)).with_priority(200).into_any_element();
+            panel.prepaint_as_root(row.origin, AvailableSpace::min_size(), window, cx);
+            panel
+        },
+        |_, mut panel, window, cx| panel.paint(window, cx),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
