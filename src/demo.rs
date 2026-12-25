@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -21,6 +22,35 @@ pub fn start() -> String {
         }
     });
     format!("http://127.0.0.1:{port}")
+}
+
+/// 按顺序给出准备好的回答，并把收到的每个请求原样交出来。
+pub fn script(replies: Vec<(u16, String)>) -> (String, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("无法启动示例服务");
+    let port = listener.local_addr().expect("示例服务没有地址").port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for (status, body) in replies {
+            let Ok((stream, _)) = listener.accept() else { return };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut reader = BufReader::new(&stream);
+            let (mut head, mut length) = (String::new(), 0);
+            while !head.ends_with("\r\n\r\n") {
+                let from = head.len();
+                if reader.read_line(&mut head).is_ok_and(|n| n > 0) {
+                    let line = head[from..].to_ascii_lowercase();
+                    length = line.strip_prefix("content-length:").and_then(|n| n.trim().parse().ok()).unwrap_or(length);
+                } else {
+                    break;
+                }
+            }
+            let mut data = vec![0; length];
+            reader.read_exact(&mut data).ok();
+            tx.send(head + &String::from_utf8_lossy(&data)).ok();
+            reply(stream, status, "application/json", "", body.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), rx)
 }
 
 fn handle(stream: TcpStream) -> Option<()> {

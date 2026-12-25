@@ -2,6 +2,7 @@
 
 use crate::{
     app::*,
+    hints,
     history::Visit,
     i18n::{t, tf, tr},
     import,
@@ -77,8 +78,24 @@ impl Render for Roundtrip {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.go(Page::Settings, cx)))
             .on_action(cx.listener(|this, _: &FindInResponse, window, cx| this.focus_find(window, cx)))
+            .on_action(cx.listener(|this, _: &AssertHere, window, cx| this.assert_here(window, cx)))
+            .on_action(cx.listener(|this, _: &ExtractHere, window, cx| this.extract_here(window, cx)))
             .child(self.title_bar(window, cx))
             .child(h_flex().flex_1().min_h_0().items_stretch().when(self.settings.sidebar, |e| e.child(self.side(cx))).child(content))
+    }
+}
+
+/// 侧边栏里正在拖动的接口，跟着鼠标显示名称。
+#[derive(Clone)]
+struct Dragged {
+    id: usize,
+    name: SharedString,
+}
+
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div().px_2().py_1().rounded(theme.radius).bg(theme.popover).text_color(theme.popover_foreground).border_1().border_color(theme.border).shadow_md().child(self.name.clone())
     }
 }
 
@@ -324,11 +341,13 @@ impl Roundtrip {
             let this = view.read(cx);
             let Some(endpoint) = this.ws.get(id).filter(|_| !entry.is_folder()) else {
                 let view = view.clone();
+                let (target, folder) = (view.clone(), item.id.trim_start_matches('/').to_string());
                 // 分组只负责展开收起，选中行仍然留给当前接口
                 let keep = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let view = view.clone();
                     cx.defer(move |cx| view.update(cx, |this, cx| this.mark_tree(cx)));
                 };
+                let row = row.drag_over::<Dragged>(|style, _, _, cx| style.bg(cx.theme().drop_target)).on_drop(move |dragged: &Dragged, window, cx| target.update(cx, |this, cx| this.move_to(dragged.id, &folder, None, window, cx)));
                 let arrow = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
                 return row.text_size(px(size - 1.)).on_click(keep).child(
                     h_flex()
@@ -341,9 +360,28 @@ impl Roundtrip {
             };
             let active = this.current == Some(id) && this.page == Page::Request;
             let label = badge(endpoint.badge(), cx);
-            let view = view.clone();
+            let (view, target, folder) = (view.clone(), view.clone(), endpoint.folder.clone());
             row.pl_4()
                 .text_size(px(size))
+                .on_drag(Dragged { id, name: endpoint.name.clone().into() }, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                // 放在一个接口的上半行就插到它前面，下半行插到它后面
+                .suffix(move |_, _| {
+                    let half = |after: bool| {
+                        let (target, folder) = (target.clone(), folder.clone());
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h_1_2()
+                            .map(|e| if after { e.bottom_0() } else { e.top_0() })
+                            .drag_over::<Dragged>(move |style, _, _, cx| {
+                                let style = style.border_color(cx.theme().drag_border);
+                                if after { style.border_b_2() } else { style.border_t_2() }
+                            })
+                            .on_drop(move |dragged: &Dragged, window, cx| target.update(cx, |this, cx| this.move_to(dragged.id, &folder, Some((id, after)), window, cx)))
+                    };
+                    div().absolute().inset_0().child(half(false)).child(half(true))
+                })
                 .when(active, |item| item.bg(cx.theme().list_active))
                 .child(h_flex().gap_2().child(div().w(px(50.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx)))
@@ -363,7 +401,22 @@ impl Roundtrip {
             let (view, folder) = (view.clone(), folder.to_string());
             PopupMenuItem::new(t(label)).on_click(move |_, window, cx| view.update(cx, |this, cx| act(this, folder.clone(), window, cx)))
         };
-        menu.item(item("重命名分组", |this, folder, window, cx| this.group_dialog(folder, window, cx)))
+        let run = item("运行这个分组的测试", |this, folder, window, cx| {
+            if this.runner.task.is_none() {
+                this.runner.scope = Some(folder);
+                this.go(Page::Tests, cx);
+                this.run_tests(false, window, cx);
+            }
+        });
+        // 未分类的不是真正的分组，没有公共设置
+        let menu = if folder.is_empty() { menu } else { menu.item(item("分组设置", |this, folder, window, cx| this.settings_dialog(folder, window, cx))) };
+        // 上级分组可能没有直接放请求，侧边栏里看不到，从这里进
+        let parents = folder.match_indices('/').map(|(at, _)| folder[..at].to_string());
+        let menu = parents.fold(menu, |menu, parent| {
+            let (view, label) = (view.clone(), tf("上级分组“{}”的设置", &[&parent]));
+            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| view.update(cx, |this, cx| this.settings_dialog(parent.clone(), window, cx))))
+        });
+        menu.item(run).item(item("重命名分组", |this, folder, window, cx| this.group_dialog(folder, window, cx)))
             .separator()
             .item(item("删除分组", |this, folder, window, cx| this.delete_group_dialog(folder, window, cx)).danger())
     }
@@ -375,7 +428,7 @@ impl Roundtrip {
         let mut entries: Vec<(SharedString, Glyph, Act)> = vec![];
         // 接口排在最前面，和 entries 的开头一一对应
         let vars = self.vars();
-        let words: Rc<Vec<SharedString>> = Rc::new(self.ws.endpoints.iter().map(|e| Self::search_text(&e.endpoint, &vars).into()).collect());
+        let words: Rc<Vec<SharedString>> = Rc::new(self.ws.endpoints.iter().map(|e| Self::search_text(&self.ws.resolve(&e.endpoint), &vars).into()).collect());
         for saved in &self.ws.endpoints {
             let id = saved.id;
             entries.push((format!("{}  {}", saved.endpoint.badge(), saved.endpoint.name).into(), Glyph::ArrowRightLeft, Rc::new(move |this, window, cx| this.select(id, window, cx))));
@@ -386,7 +439,8 @@ impl Roundtrip {
         entries.push((t("运行批量测试"), Glyph::Play, Rc::new(|this, window, cx| {
             this.go(Page::Tests, cx);
             if this.runner.task.is_none() {
-                this.run_tests(window, cx);
+                this.runner.scope = None;
+                this.run_tests(false, window, cx);
             }
         })));
         entries.push((t("编辑环境变量"), Glyph::Braces, Rc::new(|this, _, cx| this.go(Page::Envs, cx))));
@@ -516,6 +570,35 @@ impl Roundtrip {
         });
     }
 
+    /// 分组的公共设置：基础地址、请求头和鉴权。
+    fn settings_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_group(&folder, window, cx);
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let form = view.update(cx, |this, cx| this.settings_form(cx).into_any_element());
+            let save = view.clone();
+            dialog.title(tf("“{}”的分组设置", &[&folder])).w(px(660.)).on_ok(|_, _, _| false).child(form).footer(h_flex().justify_end().gap_2().child(cancel_button()).child(Button::new("dialog-ok").primary().label(t("保存")).on_click(move |_, window, cx| {
+                save.update(cx, |this, cx| this.save_group(window, cx));
+                window.close_dialog(cx);
+            })))
+        });
+    }
+
+    fn settings_form(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let vars = Rc::new(self.vars());
+        let border = cx.theme().border;
+        let base = labelled(t("基础地址"), hints::marked(Input::new(&self.group_form.base), &vars).aria_label(t("基础地址")), cx).child(div().text_color(muted).child(t("请求的地址以 / 开头时，接在这个地址后面。")));
+        let headers = labelled(t("公共请求头"), div().h(px(190.)).border_1().border_color(border).rounded(cx.theme().radius).overflow_hidden().child(self.table(Rows::Group, cx)), cx);
+        let auth = labelled(t("鉴权"), self.auth_form(Whose::Group, cx), cx);
+        v_flex()
+            .gap_4()
+            .child(div().text_color(muted).child(t("这个分组和下级分组里的请求都会用到。请求自己写了同名的请求头或鉴权，就用自己的；不想带某个请求头，在请求里加上同名的一行再取消勾选。")))
+            .child(base)
+            .child(headers)
+            .child(auth)
+    }
+
     fn group_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(t("用 / 分层，和已有分组同名会合并")).default_value(folder.clone()));
         let view = cx.entity();
@@ -604,7 +687,7 @@ impl Roundtrip {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(div().text_color(cx.theme().muted_foreground).child(t("粘贴 cURL 命令、Postman 集合或 OpenAPI（JSON / YAML），会自动识别。")))
+                        .child(div().text_color(cx.theme().muted_foreground).child(t("粘贴 cURL 命令、OpenAPI、HAR，或者 Postman、Insomnia、Bruno 导出的内容，会自动识别。")))
                         .child(div().h(px(240.)).border_1().border_color(cx.theme().border).rounded(cx.theme().radius).overflow_hidden().child(Editor::new(&text).appearance(false).h_full().aria_label(t("要导入的内容"))))
                         .children(message.map(|m| div().px_3().py_2().rounded(cx.theme().radius).bg(cx.theme().red.opacity(0.1)).text_color(cx.theme().red).child(m))),
                 )

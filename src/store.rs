@@ -1,11 +1,12 @@
 //! 工作区：集合文件夹、环境文件和本机设置。
 
 use crate::{
-    model::{self, Endpoint, Vars, is_literal_secret, is_secret},
+    model::{self, AuthKind, Endpoint, Group, Vars, is_literal_secret, is_secret},
     secrets::Secrets,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -133,6 +134,8 @@ pub struct Settings {
     pub network: Network,
     /// 启动时检查有没有新版本。
     pub check_updates: bool,
+    /// 批量测试里一个请求没通过，再试几次。
+    pub retries: usize,
     pub projects: Vec<Project>,
     /// 当前项目的文件夹。下面几项也是当前项目的，切走时才存进 `projects`。
     pub workspace: PathBuf,
@@ -160,6 +163,7 @@ impl Default for Settings {
             window: None,
             network: Network::default(),
             check_updates: true,
+            retries: 0,
             projects: vec![],
             workspace: dirs::home_dir().unwrap_or_default().join("Roundtrip"),
             env: String::new(),
@@ -309,9 +313,14 @@ impl Env {
     }
 }
 
+/// 分组的公共设置放在分组文件夹里的这个文件；以点开头，不会和接口重名。
+const GROUP_FILE: &str = ".group.toml";
+
 pub struct Workspace {
     pub root: PathBuf,
     pub endpoints: Vec<Saved>,
+    /// 有公共设置的分组，按文件夹存放。
+    groups: HashMap<String, Group>,
     pub envs: Vec<Env>,
     pub secrets: Secrets,
     /// 读不懂的文件和原因；不会去动它们。
@@ -347,9 +356,14 @@ pub fn file_name(name: &str) -> String {
     if out.is_empty() || reserved { format!("_{out}") } else { out }
 }
 
+/// 分组对应的文件夹，相对集合文件夹。
+fn tidy(folder: &str) -> String {
+    folder.split('/').filter(|p| !p.trim().is_empty()).map(file_name).collect::<Vec<_>>().join("/")
+}
+
 impl Workspace {
     pub fn empty(root: &Path) -> Self {
-        Self { root: root.into(), endpoints: vec![], envs: vec![], secrets: Secrets::default(), broken: vec![], next: 0 }
+        Self { root: root.into(), endpoints: vec![], groups: HashMap::new(), envs: vec![], secrets: Secrets::default(), broken: vec![], next: 0 }
     }
 
     pub fn open(root: &Path) -> Self {
@@ -361,6 +375,15 @@ impl Workspace {
             let read = fs::read_to_string(this.full(&path)).map_err(|e| e.to_string());
             let secrets = &mut this.secrets;
             let key = auth_key(root, &path);
+            if path.rsplit('/').next() == Some(GROUP_FILE) {
+                match read.and_then(|text| model::group_from_toml(&text, || secrets.get(&key))) {
+                    Ok(group) => {
+                        this.groups.insert(folder, group);
+                    }
+                    Err(error) => this.broken.push((path, error)),
+                }
+                continue;
+            }
             match read.and_then(|text| Ok((model::from_toml(&folder, &text, || secrets.get(&key))?, text))) {
                 Ok((endpoint, text)) => {
                     this.push(endpoint, path, text);
@@ -411,7 +434,7 @@ impl Workspace {
         let Some(ix) = self.endpoints.iter().position(|e| e.id == id) else { return Ok(()) };
         let endpoint = self.endpoints[ix].endpoint.clone();
         let old = self.endpoints[ix].path.clone();
-        let folder = endpoint.folder.split('/').filter(|p| !p.trim().is_empty()).map(file_name).collect::<Vec<_>>().join("/");
+        let folder = tidy(&endpoint.folder);
         let stem = file_name(&endpoint.name);
         let join = |name: String| if folder.is_empty() { name } else { format!("{folder}/{name}") };
         let mut path = join(format!("{stem}.toml"));
@@ -455,6 +478,101 @@ impl Workspace {
         }
         self.endpoints.remove(ix);
         Ok(())
+    }
+
+    /// 把接口放到一个分组里、before 前面，空表示放在最后；分组里的顺序重新排号。
+    pub fn arrange(&mut self, id: usize, folder: &str, before: Option<usize>) -> io::Result<()> {
+        let Some(at) = self.endpoints.iter().position(|e| e.id == id) else { return Ok(()) };
+        let mut saved = self.endpoints.remove(at);
+        saved.endpoint.folder = folder.into();
+        let target = before.and_then(|before| self.endpoints.iter().position(|e| e.id == before));
+        let last = || self.endpoints.iter().rposition(|e| e.endpoint.folder == folder).map(|ix| ix + 1);
+        let to = target.or_else(last).unwrap_or(self.endpoints.len());
+        self.endpoints.insert(to, saved);
+        let mut changed = vec![id];
+        for (order, e) in self.endpoints.iter_mut().filter(|e| e.endpoint.folder == folder).enumerate() {
+            if e.endpoint.order != order as i64 {
+                e.endpoint.order = order as i64;
+                changed.push(e.id);
+            }
+        }
+        changed.into_iter().try_for_each(|id| self.save(id))
+    }
+
+    // ---- 分组的公共设置 ----
+
+    /// 从最近的分组到最外层，有公共设置的都列出来。
+    fn chain(&self, folder: &str) -> Vec<(&str, &Group)> {
+        let folder = tidy(folder);
+        let mut at = Some(folder.as_str());
+        let mut out = vec![];
+        while let Some(path) = at {
+            if let Some((path, group)) = self.groups.get_key_value(path) {
+                out.push((path.as_str(), group));
+            }
+            at = path.rsplit_once('/').map(|(parent, _)| parent);
+        }
+        out
+    }
+
+    /// 补上分组公共设置以后，真正要发送的样子。
+    pub fn resolve(&self, endpoint: &Endpoint) -> Endpoint {
+        let mut out = endpoint.clone();
+        let groups: Vec<&Group> = self.chain(&endpoint.folder).into_iter().map(|(_, group)| group).collect();
+        out.inherit(&groups);
+        out
+    }
+
+    /// 跟随分组的请求，鉴权来自哪个分组。
+    pub fn auth_from(&self, folder: &str) -> Option<(String, AuthKind)> {
+        self.chain(folder).into_iter().find(|(_, group)| group.auth.kind != AuthKind::Inherit).map(|(path, group)| (path.into(), group.auth.kind))
+    }
+
+    pub fn group(&self, folder: &str) -> Group {
+        self.groups.get(&tidy(folder)).cloned().unwrap_or_default()
+    }
+
+    /// 存下分组的公共设置；全都没填就删掉文件。
+    pub fn set_group(&mut self, folder: &str, group: Group) -> io::Result<()> {
+        let folder = tidy(folder);
+        if folder.is_empty() || self.group(&folder) == group {
+            return Ok(());
+        }
+        let path = format!("{folder}/{GROUP_FILE}");
+        if self.broken.iter().any(|(broken, _)| *broken == path) {
+            return Err(io::Error::other("分组的 .group.toml 有语法错误，先修好它才能保存"));
+        }
+        let key = auth_key(&self.root, &path);
+        if group == Group::default() {
+            match fs::remove_file(self.full(&path)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            self.secrets.set(&key, "");
+            self.groups.remove(&folder);
+            self.prune(&path);
+            return Ok(());
+        }
+        write(&self.full(&path), &model::group_toml(&group))?;
+        self.secrets.set(&key, if is_literal_secret(&group.auth.secret) { &group.auth.secret } else { "" });
+        self.groups.insert(folder, group);
+        Ok(())
+    }
+
+    /// 分组里的接口都移走以后，公共设置跟着去新的分组；新分组自己有的不覆盖。下级分组还在用的，原来的留着。
+    pub fn move_group(&mut self, old: &str, new: Option<&str>) -> io::Result<()> {
+        let (from, group) = (tidy(old), self.group(old));
+        if group == Group::default() {
+            return Ok(());
+        }
+        if let Some(new) = new {
+            if self.group(new) != Group::default() {
+                return Ok(());
+            }
+            self.set_group(new, group)?;
+        }
+        let used = self.endpoints.iter().map(|e| tidy(&e.endpoint.folder)).any(|f| f == from || f.starts_with(&format!("{from}/")));
+        if used { Ok(()) } else { self.set_group(&from, Group::default()) }
     }
 
     /// 删掉空了的分组文件夹；里面还有别的东西时系统会拒绝删除。
@@ -558,7 +676,7 @@ fn collect(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
         let Ok(name) = entry.file_name().into_string() else { continue };
         let Ok(kind) = entry.file_type() else { continue };
         let path = format!("{prefix}{name}");
-        if name.starts_with('.') {
+        if name.starts_with('.') && name != GROUP_FILE {
             continue;
         }
         if kind.is_dir() && depth < 8 {
@@ -645,5 +763,80 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!((file_name("con"), file_name("..x. "), file_name("  "), file_name("com1.a")), ("_con".into(), "x".into(), "_".into(), "_com1.a".into()));
+    }
+
+    #[test]
+    fn groups_are_inherited() {
+        let dir = Temp::new("groups");
+        let mut w = Workspace::open(&dir.0);
+        let bearer = model::Auth { kind: AuthKind::Bearer, name: String::new(), secret: "{{t}}".into() };
+        let pair = model::Pair::new;
+        w.set_group("店", Group { base: "http://a/".into(), headers: vec![pair("X", "外"), pair("Z", "外")], auth: bearer.clone(), ..Default::default() }).unwrap();
+        w.set_group("店/订单", Group { base: "/v2".into(), headers: vec![pair("x", "里"), pair("Y", "里")], ..Default::default() }).unwrap();
+        let id = w.add(Endpoint { url: "/list".into(), headers: vec![model::Pair { on: false, ..pair("y", "") }], ..endpoint("店/订单", "列表") });
+        w.save(id).unwrap();
+
+        // 从文件重新读，继承的内容不能写进请求自己的文件
+        let mut w = Workspace::open(&dir.0);
+        assert!(w.broken.is_empty() && w.endpoints.len() == 1);
+        let own = w.endpoints[0].endpoint.clone();
+        assert_eq!((own.url.as_str(), own.headers.len(), own.auth.kind), ("/list", 1, AuthKind::Inherit));
+        let e = w.resolve(&own);
+        assert_eq!((e.url.as_str(), &e.auth), ("http://a/v2/list", &bearer));
+        let headers: Vec<_> = e.headers.iter().filter(|h| h.on).map(|h| (h.name.as_str(), h.value.as_str())).collect();
+        assert_eq!(headers, [("x", "里"), ("Z", "外")], "近的分组优先，请求里停用的不带");
+        assert_eq!(w.auth_from("店/订单"), Some(("店".into(), AuthKind::Bearer)));
+
+        // 请求自己写的优先；写全了的地址不接基础地址；别的分组不受影响
+        let mut free = Endpoint { url: "https://b/x".into(), ..own.clone() };
+        free.auth.kind = AuthKind::None;
+        let free = w.resolve(&free);
+        assert_eq!((free.url.as_str(), free.auth.kind), ("https://b/x", AuthKind::None));
+        let other = Endpoint { folder: "店铺".into(), ..own };
+        assert_eq!(w.resolve(&other), other);
+
+        w.set_group("店/订单", Group::default()).unwrap();
+        assert!(!dir.0.join("collections/店/订单/.group.toml").exists());
+    }
+
+    #[test]
+    fn groups_move_with_their_requests() {
+        let dir = Temp::new("move");
+        let mut w = Workspace::open(&dir.0);
+        let group = Group { base: "http://a".into(), ..Default::default() };
+        w.set_group("旧", group.clone()).unwrap();
+        let id = w.add(endpoint("旧", "列表"));
+        w.save(id).unwrap();
+        w.get_mut(id).unwrap().folder = "新".into();
+        w.save(id).unwrap();
+        w.move_group("旧", Some("新")).unwrap();
+        assert_eq!((w.group("新"), w.group("旧")), (group, Group::default()));
+        assert!(!dir.0.join("collections/旧").exists());
+        w.remove(id).unwrap();
+        w.move_group("新", None).unwrap();
+        assert!(!dir.0.join("collections/新").exists());
+
+        // 读不懂的分组设置不能覆盖
+        fs::create_dir_all(dir.0.join("collections/坏")).unwrap();
+        fs::write(dir.0.join("collections/坏/.group.toml"), "base = ").unwrap();
+        let mut w = Workspace::open(&dir.0);
+        assert!(w.broken.len() == 1 && w.set_group("坏", Group { base: "x".into(), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn dragging_keeps_the_order() {
+        let dir = Temp::new("arrange");
+        let mut w = Workspace::open(&dir.0);
+        let ids: Vec<usize> = ["a", "b", "c"].map(|name| w.add(endpoint("店", name))).into();
+        let other = w.add(endpoint("别处", "d"));
+        ids.iter().chain([&other]).for_each(|id| w.save(*id).unwrap());
+        let order = |w: &Workspace, folder: &str| w.endpoints.iter().filter(|e| e.endpoint.folder == folder).map(|e| e.endpoint.name.clone()).collect::<Vec<_>>().concat();
+        w.arrange(ids[2], "店", Some(ids[0])).unwrap();
+        assert_eq!(order(&Workspace::open(&dir.0), "店"), "cab");
+        w.arrange(ids[2], "店", None).unwrap();
+        w.arrange(other, "店", Some(ids[1])).unwrap();
+        let again = Workspace::open(&dir.0);
+        assert_eq!((order(&w, "店"), order(&again, "店"), again.endpoints.len()), ("adbc".into(), "adbc".into(), 4));
+        assert!(!dir.0.join("collections/别处").exists());
     }
 }

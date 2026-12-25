@@ -7,7 +7,8 @@ use crate::{
     http::Phase,
     i18n::{t, tf},
     import,
-    model::{Assert, AuthKind, BodyKind, Extract, Field, Op, Pair, Protocol, bodyless, essence, is_json, is_type, json_fault, mime_of},
+    model::{Assert, AuthKind, BodyKind, Endpoint, Extract, Field, Grant, Op, Pair, Protocol, bodyless, essence, is_json, is_type, json_fault, mime_of},
+    oauth,
     shell::{badge, badge_color, badge_text, empty, panel, picker, segments, send_keys, status_color, toast},
     theme,
 };
@@ -34,9 +35,9 @@ use std::{cell::Cell, rc::Rc};
 pub fn tabs(protocol: Protocol) -> &'static [ReqTab] {
     use ReqTab::*;
     match protocol {
-        Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Extracts, Options, Source],
-        Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Extracts, Options, Source],
-        Protocol::Ws => &[Body, Params, Headers, Auth, Source],
+        Protocol::Http => &[Params, Body, Headers, Auth, Asserts, Extracts, Options, Note, Source],
+        Protocol::Graphql => &[Body, Variables, Headers, Auth, Asserts, Extracts, Options, Note, Source],
+        Protocol::Ws => &[Body, Params, Headers, Auth, Note, Source],
     }
 }
 
@@ -169,13 +170,16 @@ impl Roundtrip {
     /// 替换变量后的真实地址，没有值的变量标红；和地址栏里写的一样就不显示。
     fn preview(&self, cx: &App) -> Option<Div> {
         let text = |s: &Entity<input::InputState>| s.read(cx).value().to_string();
-        let draft = crate::model::Endpoint {
-            url: text(&self.url),
+        let written = text(&self.url);
+        let draft = Endpoint {
+            folder: self.endpoint().map(|e| e.folder.clone()).unwrap_or_default(),
+            url: written.clone(),
             params: self.params.iter().map(|r| Pair { on: r.on, name: text(&r.name), value: text(&r.value) }).collect(),
             ..Default::default()
         };
-        let url = Self::resolved_url(&draft, &self.vars());
-        if url == draft.url {
+        let vars = self.vars();
+        let url = Self::resolved_url(&self.ws.resolve(&draft), &vars);
+        if url == written {
             return None;
         }
         let undefined = HighlightStyle { color: Some(cx.theme().red), ..Default::default() };
@@ -183,8 +187,9 @@ impl Roundtrip {
         let mut from = 0;
         while let Some(start) = url[from..].find("{{").map(|i| i + from) {
             let Some(end) = url[start..].find("}}").map(|i| i + start + 2) else { break };
-            // 内置函数发送时才算，这里显示名字，不算没有值
-            if !crate::funcs::exists(url[start + 2..end - 2].trim()) {
+            // 内置函数发送时才算，这里显示名字，不算没有值；参数里的空格已经转义过
+            let inner = url[start..end].replace("%20", " ");
+            if !crate::model::is_ref(inner[2..inner.len() - 2].trim()) || crate::model::problem(&inner, &vars).is_some() {
                 marks.push((start..end, undefined));
             }
             from = end;
@@ -203,7 +208,7 @@ impl Roundtrip {
     pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.store(cx);
         let Some(endpoint) = self.ws.get(id) else { return };
-        match Self::build(endpoint, &self.vars()) {
+        match self.prepared(endpoint) {
             Ok(request) => self.copy(import::to_curl(&request), "已复制，变量已替换成当前环境的值", window, cx),
             Err(message) => window.push_notification(toast(notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
         }
@@ -212,7 +217,7 @@ impl Roundtrip {
     fn code_dialog(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.store(cx);
         let Some(endpoint) = self.ws.get(id) else { return };
-        let request = match Self::build(endpoint, &self.vars()) {
+        let request = match self.prepared(endpoint) {
             _ if endpoint.protocol.is_live() => Err("WebSocket 请求不能生成代码".to_string()),
             request => request,
         };
@@ -274,6 +279,7 @@ impl Roundtrip {
                 ReqTab::Asserts => (t("断言"), self.asserts.len()),
                 ReqTab::Extracts => (t("提取"), self.extracts.len()),
                 ReqTab::Options => (t("选项"), self.stay as usize + !self.timeout.read(cx).value().is_empty() as usize),
+                ReqTab::Note => (t("备注"), 0),
                 ReqTab::Source => (t("源文件"), 0),
             };
             if n > 0 { format!("{name} {n}").into() } else { name }
@@ -297,7 +303,8 @@ impl Roundtrip {
             ReqTab::Asserts => self.assert_table(cx).into_any_element(),
             ReqTab::Extracts => self.extract_table(cx).into_any_element(),
             ReqTab::Options => self.options_form(cx).into_any_element(),
-            ReqTab::Auth => self.auth_form(cx).into_any_element(),
+            ReqTab::Auth => div().id("auth").size_full().overflow_y_scroll().child(self.auth_form(Whose::Request, cx).p_4()).into_any_element(),
+            ReqTab::Note => editor(&self.note, t("备注")).into_any_element(),
             ReqTab::Variables => editor(&self.variables, t("变量")).into_any_element(),
             ReqTab::Body if protocol == Protocol::Ws => {
                 let connected = self.current.and_then(|id| self.streams.get(&id)).is_some_and(|s| s.connected);
@@ -603,23 +610,35 @@ impl Roundtrip {
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vars = self.vars();
         let text = self.body.read(cx).value().to_string();
-        if let Some(name) = crate::model::missing(&text, &vars) {
-            return window.push_notification(toast(notification::NotificationType::Warning, tf("变量 {} 在当前环境里没有值", &[&format!("{{{{{name}}}}}")])), cx);
+        if let Some(problem) = crate::model::problem(&text, &vars) {
+            return window.push_notification(toast(notification::NotificationType::Warning, crate::i18n::tr(&problem)), cx);
         }
         if let Some(live) = self.current.and_then(|id| self.streams.get(&id)).and_then(|s| s.live.as_ref()) {
             live.send(crate::model::expand(&text, &vars));
         }
     }
 
-    fn table(&self, kind: Rows, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 从分组带过来、自己没有写的请求头。
+    fn inherited(&self, cx: &App) -> Vec<Pair> {
+        let headers = pairs(&self.headers, cx);
+        let own = headers.len();
+        let draft = Endpoint { folder: self.endpoint().map(|e| e.folder.clone()).unwrap_or_default(), headers, ..Default::default() };
+        self.ws.resolve(&draft).headers.split_off(own).into_iter().filter(|h| h.on).collect()
+    }
+
+    pub fn table(&self, kind: Rows, cx: &mut Context<Self>) -> impl IntoElement {
         let (rows, id) = match kind {
             Rows::Params => (&self.params, "params"),
             Rows::Headers => (&self.headers, "headers"),
             Rows::Form => (&self.form, "form"),
+            Rows::Group => (&self.group_form.headers, "group-headers"),
         };
         let mono = cx.theme().mono_font_family.clone();
         let multipart = kind == Rows::Form && self.kind == BodyKind::Multipart;
-        let added = self.auto_type(cx).filter(|_| kind == Rows::Headers);
+        let inherited = if kind == Rows::Headers { self.inherited(cx) } else { vec![] };
+        let typed = inherited.iter().any(|h| is_type(&h.name));
+        let added = self.auto_type(cx).filter(|_| kind == Rows::Headers && !typed);
+        let muted = cx.theme().muted_foreground;
         let view = cx.entity();
         let vars = Rc::new(self.vars());
         v_flex()
@@ -627,6 +646,7 @@ impl Roundtrip {
             .size_full()
             .overflow_y_scroll()
             .children(added.map(|mime| line(cx).text_color(cx.theme().muted_foreground).child(div().flex_1().min_w_0().truncate().child(tf("自动带上 Content-Type: {}", &[mime])))))
+            .children(inherited.iter().map(|h| line(cx).text_color(muted).child(div().flex_1().min_w_0().truncate().child(tf("来自分组的 {}: {}", &[&h.name, &h.value])))))
             .children(rows.iter().map(|row| {
                 let key = row.id;
                 let value = if row.file {
@@ -635,11 +655,11 @@ impl Roundtrip {
                     let tip = if path.is_empty() { label.clone() } else { path };
                     Button::new(("file", key)).outline().small().max_w_full().icon(Glyph::File).label(label).tooltip(tip).on_click(cx.listener(move |this, _, window, cx| this.pick_files(Some(key), window, cx))).into_any_element()
                 } else {
-                    let options = if kind == Rows::Headers { hints::values(&row.name.read(cx).value()) } else { vec![] };
+                    let options = if kind.headers() { hints::values(&row.name.read(cx).value()) } else { vec![] };
                     let menu = (!options.is_empty()).then(|| choices(("value-choices", key), t("常用的值"), options, &row.value));
                     hints::marked(Input::new(&row.value), &vars).appearance(false).small().list(&row.picks).when_some(menu, |e, menu| e.suffix(menu)).into_any_element()
                 };
-                let menu = (kind == Rows::Headers).then(|| choices(("name-choices", key), t("常用的请求头"), hints::names(), &row.name));
+                let menu = kind.headers().then(|| choices(("name-choices", key), t("常用的请求头"), hints::names(), &row.name));
                 let name = hints::marked(Input::new(&row.name), &vars).appearance(false).small().list(&row.names).when_some(menu, |e, menu| e.suffix(menu));
                 line(cx)
                     .id((id, key))
@@ -666,11 +686,11 @@ impl Roundtrip {
             }))
             .child(h_flex().py_2().pl(px(2.)).gap_1().child(Button::new("add").ghost().small().icon(IconName::Plus).label(match kind {
                 Rows::Params => t("添加参数"),
-                Rows::Headers => t("添加请求头"),
+                Rows::Headers | Rows::Group => t("添加请求头"),
                 Rows::Form => t("添加字段"),
             }).on_click(cx.listener(move |this, _, window, cx| {
                 let blank = Pair::new("", "");
-                let row = if kind == Rows::Headers { this.header_row(&blank, window, cx) } else { this.row(&blank, window, cx) };
+                let row = if kind.headers() { this.header_row(&blank, window, cx) } else { this.row(&blank, window, cx) };
                 row.name.update(cx, |s, cx| s.focus(window, cx));
                 this.rows(kind).push(row);
                 cx.notify();
@@ -701,13 +721,13 @@ impl Roundtrip {
                     .id(("assert", key))
                     .child(div().w(px(16.)).text_center().text_color(color).child(mark))
                     .child(div().flex_1().min_w_0().font_family(mono.clone()).child(Input::new(&row.source).appearance(false).small()))
-                    .child(div().w(px(76.)).child(picker(("op", key), None, None, Op::ALL.map(|o| t(o.label())).to_vec(), row.op as usize, cx, move |this, ix, _, cx| {
+                    .child(div().w(px(96.)).child(picker(("op", key), None, None, Op::ALL.map(|o| t(o.label())).to_vec(), row.op as usize, cx, move |this, ix, _, cx| {
                         if let Some(row) = this.asserts.iter_mut().find(|r| r.id == key) {
                             row.op = Op::ALL[ix];
                         }
                         this.touch(cx);
                     })))
-                    .child(div().flex_1().min_w_0().font_family(mono.clone()).when(row.op != Op::Exists, |e| e.child(Input::new(&row.expect).appearance(false).small())))
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).when(row.op.expects(), |e| e.child(Input::new(&row.expect).appearance(false).small())))
                     .child(Button::new(("remove-assert", key)).ghost().xsmall().icon(IconName::Close).accessibility_label(t("删除断言")).on_click(cx.listener(move |this, _, _, cx| {
                         this.asserts.retain(|r| r.id != key);
                         this.touch(cx);
@@ -718,7 +738,16 @@ impl Roundtrip {
                 this.asserts.push(row);
                 this.touch(cx);
             }))))
-            .child(div().px_3().pb_3().text_color(cx.theme().muted_foreground).child(t("取值可以写 status、time、body、header:名称，或 $.data[0].id 这样的 JSON 路径。")))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pb_3()
+                    .gap_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t("取值可以写 status、time、body、header:名称，或 $.data[0].id 这样的 JSON 路径。"))
+                    .child(t("类型写 string、number、boolean、array、object 或 null；长度可以写 3，也可以写 >0 这样的比较。"))
+                    .child(t("在响应体里右键一个值，可以直接生成断言。")),
+            )
     }
 
     /// 从响应里取值存成变量。
@@ -793,35 +822,112 @@ impl Roundtrip {
             )
     }
 
-    fn auth_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 编辑鉴权的表单，请求和分组设置共用。
+    pub fn auth_form(&self, whose: Whose, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let vars = Rc::new(self.vars());
-        let kinds = [t("无"), "Bearer Token".into(), "Basic".into(), "API Key".into()];
-        let (name, secret) = match self.auth {
-            AuthKind::None => (None, None),
+        let form = match whose {
+            Whose::Request => &self.auth,
+            Whose::Group => &self.group_form.auth,
+        };
+        let (kind, code) = (form.kind, form.grant == Grant::Code);
+        let (name, secret) = match kind {
+            AuthKind::Inherit | AuthKind::None => (None, None),
             AuthKind::Bearer => (None, Some(t("令牌"))),
             AuthKind::Basic => (Some(t("用户名")), Some(t("密码"))),
             AuthKind::Key => (Some(t("请求头名称")), Some(t("密钥"))),
+            AuthKind::OAuth2 => (Some(t("客户端 ID")), Some(t("客户端密钥"))),
         };
         let field = |label: SharedString, input: Input| v_flex().gap_1().child(div().text_color(muted).child(label.clone())).child(input.aria_label(label));
-        let reveal = Button::new("reveal").ghost().xsmall().icon(if self.reveal_auth { IconName::EyeOff } else { IconName::Eye }).tooltip(if self.reveal_auth { t("隐藏") } else { t("显示") }).on_click(cx.listener(|this, _, window, cx| {
-            this.reveal_auth = !this.reveal_auth;
-            let masked = !this.reveal_auth;
-            this.auth_secret.update(cx, |s, cx| s.set_masked(masked, window, cx));
-            hints::mark(&this.auth_secret, cx);
+        let plain = |label: SharedString, state: &Entity<input::InputState>| field(label, hints::marked(Input::new(state), &vars));
+        let reveal = Button::new("reveal").ghost().xsmall().icon(if form.reveal { IconName::EyeOff } else { IconName::Eye }).tooltip(if form.reveal { t("隐藏") } else { t("显示") }).on_click(cx.listener(move |this, _, window, cx| {
+            let form = this.auth_form_mut(whose);
+            form.reveal = !form.reveal;
+            let (masked, state) = (!form.reveal, form.secret.clone());
+            state.update(cx, |s, cx| s.set_masked(masked, window, cx));
+            hints::mark(&state, cx);
             cx.notify();
         }));
+        let hint = match kind {
+            AuthKind::Inherit => {
+                let folder = match whose {
+                    Whose::Request => self.endpoint().map(|e| e.folder.clone()).unwrap_or_default(),
+                    Whose::Group => self.group_form.folder.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default(),
+                };
+                match self.ws.auth_from(&folder) {
+                    Some((group, kind)) => tf("用分组“{}”设置的鉴权：{}。", &[&group, &t(kind.label())]).into(),
+                    None => t("分组没有设置鉴权，所以不带。右键左侧的分组，在“分组设置”里可以统一设置。"),
+                }
+            }
+            AuthKind::None => t("这个请求不带鉴权信息。"),
+            _ => t("可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。"),
+        };
+        let oauth = kind == AuthKind::OAuth2;
         v_flex()
-            .p_4()
             .gap_4()
-            .max_w(px(460.))
-            .child(h_flex().child(segments("auth-kind", self.auth as usize, kinds, cx).small().on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.auth = AuthKind::ALL[*ix];
+            .max_w(px(560.))
+            .child(h_flex().child(segments("auth-kind", kind as usize, AuthKind::ALL.map(|k| t(k.label())), cx).small().on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                this.auth_form_mut(whose).kind = AuthKind::ALL[*ix];
                 this.touch(cx);
             }))))
-            .children(name.map(|label| field(label, hints::marked(Input::new(&self.auth_name), &vars).list(&self.name_picks))))
-            .children(secret.map(|label| field(label, hints::marked(Input::new(&self.auth_secret), &vars).list(&self.secret_picks).suffix(reveal))))
-            .child(div().text_color(muted).child(if self.auth == AuthKind::None { t("这个请求不带鉴权信息。") } else { t("可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。") }))
+            .when(oauth, |e| {
+                e.child(h_flex().child(segments("grant", form.grant as usize, [t("客户端凭证"), t("授权码，在浏览器里登录")], cx).small().on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                    this.auth_form_mut(whose).grant = if *ix == 0 { Grant::Client } else { Grant::Code };
+                    this.touch(cx);
+                }))))
+                .when(code, |e| e.child(plain(t("授权地址"), &form.auth_url)))
+                .child(plain(t("令牌地址"), &form.token_url))
+            })
+            .children(name.map(|label| field(label, hints::marked(Input::new(&form.name), &vars).list(&form.name_picks))))
+            .children(secret.map(|label| field(label, hints::marked(Input::new(&form.secret), &vars).list(&form.secret_picks).suffix(reveal))))
+            .when(oauth, |e| {
+                e.child(plain(t("权限范围"), &form.scope))
+                    .child(h_flex().child(Checkbox::new("oauth-basic").label(t("把客户端 ID 和密钥放在请求头里")).checked(form.basic).on_change(cx.listener(move |this, on: &bool, _, cx| {
+                        this.auth_form_mut(whose).basic = *on;
+                        this.touch(cx);
+                    }))))
+                    .when(code, |e| {
+                        let address = oauth::callback(form.port.read(cx).value().parse().unwrap_or_default());
+                        e.child(plain(t("回调端口"), &form.port)).child(div().text_color(muted).child(tf("在服务端登记这个回调地址：{}", &[&address])))
+                    })
+            })
+            .children(self.token_row(whose, cx))
+            .child(div().text_color(muted).child(hint))
+    }
+
+    /// OAuth 2.0 的令牌现在怎么样，以及获取和清除。
+    fn token_row(&self, whose: Whose, cx: &mut Context<Self>) -> Option<Div> {
+        let draft = self.auth_draft(whose, cx);
+        if draft.auth.kind != AuthKind::OAuth2 {
+            return None;
+        }
+        // 还没填完整的不算出错，点获取时再说
+        let plan = self.plan(&draft, &self.vars()).ok().flatten();
+        let token = plan.as_ref().and_then(|plan| plan.saved());
+        let busy = self.login.is_some();
+        let state = match &token {
+            _ if busy && draft.oauth.grant == Grant::Code => t("在浏览器里登录，完成后会自动回来"),
+            _ if busy => t("正在获取令牌"),
+            None if draft.oauth.grant == Grant::Client => t("还没有令牌，发送时自动获取"),
+            None => t("还没有令牌"),
+            Some(token) if !token.fresh() => if token.renewable() || draft.oauth.grant == Grant::Client { t("令牌已过期，发送时自动刷新") } else { t("令牌已过期，需要重新登录") },
+            Some(token) => match token.expires.and_then(|at| chrono::DateTime::from_timestamp(at, 0)) {
+                Some(at) => tf("令牌可用，{} 到期", &[&at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()]).into(),
+                None => t("令牌可用"),
+            },
+        };
+        let row = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(Button::new("fetch-token").outline().small().map(|b| if busy { b.icon(Spinner::new()).label(t("取消")) } else { b.label(t("获取令牌")) }).on_click(cx.listener(move |this, _, window, cx| this.fetch_token(whose, window, cx))))
+            .children(plan.filter(|_| token.is_some() && !busy).map(|plan| {
+                Button::new("forget-token").ghost().small().label(t("清除令牌")).on_click(cx.listener(move |_, _, _, cx| {
+                    plan.forget();
+                    cx.notify();
+                }))
+            }))
+            .child(div().text_color(cx.theme().muted_foreground).child(state));
+        Some(row)
     }
 }
 

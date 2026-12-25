@@ -5,7 +5,7 @@ use crate::{
     cookies,
     i18n::{t, tf, tr},
     model::{Vars, is_secret},
-    shell::{badge, elapsed, page_head, segments, toast},
+    shell::{badge, elapsed, page_head, picker, segments, toast},
     store::Env,
 };
 use gpui_kit::{
@@ -15,6 +15,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         dialog::DialogButtonProps,
         input::{Input, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         *,
     },
     prelude::FluentBuilder as _,
@@ -28,7 +29,17 @@ impl Roundtrip {
     pub fn tests_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (good, bad, muted, line, idle) = (theme.green, theme.red, theme.muted_foreground, theme.border, theme.sidebar_accent);
-        let all: Vec<_> = self.testable().into_iter().map(|(id, e)| (id, e.name.clone(), e.badge().to_string(), e.asserts.len() + e.extracts.len())).collect();
+        let listed = self.testable();
+        // 每一级分组都能选；正在用的总是列着，哪怕里面已经没有测试了
+        let mut folders: Vec<String> = vec![];
+        let levels = listed.iter().flat_map(|(_, e)| e.folder.match_indices('/').map(move |(at, _)| e.folder[..at].to_string()).chain([e.folder.clone()]));
+        for folder in levels.chain(self.runner.scope.clone()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        let none = listed.is_empty();
+        let all: Vec<_> = self.scoped().into_iter().map(|(id, e)| (id, e.name.clone(), e.badge().to_string(), e.asserts.len() + e.extracts.len())).collect();
         let chosen: Vec<usize> = all.iter().map(|(id, ..)| *id).filter(|id| !self.runner.skip.contains(id)).collect();
         let results: Vec<_> = chosen.iter().map(|id| self.runner.results.get(id)).collect();
         let passed = results.iter().flatten().filter(|r| r.problem.is_none()).count();
@@ -43,11 +54,34 @@ impl Roundtrip {
             Button::new("run")
                 .map(|b| if running { b.outline().label(t("停止")) } else { b.primary().label(tf("运行 {} 个", &[&chosen.len().to_string()])) })
                 .disabled(chosen.is_empty())
-                .on_click(cx.listener(|this, _, window, cx| this.run_tests(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.run_tests(false, window, cx))),
         );
-        if all.is_empty() {
+        if none {
             return v_flex().size_full().child(head).child(crate::shell::empty(t("还没有可以测试的接口"), t("给请求加上断言，它就会出现在这里。"), cx));
         }
+        let at = self.runner.scope.as_ref().and_then(|scope| folders.iter().position(|f| f == scope)).map_or(0, |at| at + 1);
+        let labels = [t("全部分组")].into_iter().chain(folders.iter().map(|f| if f.is_empty() { t("未分类") } else { f.clone().into() })).collect();
+        let scope = picker("test-scope", Some((Glyph::Folder, t("只测试一个分组"))), None, labels, at, cx, move |this, ix, _, cx| {
+            this.runner.scope = ix.checked_sub(1).and_then(|ix| folders.get(ix).cloned());
+            cx.notify();
+        })
+        .into_any_element();
+        let times = (0..=3).map(|n: usize| if n == 0 { t("失败不重试") } else { tf("失败重试 {} 次", &[&n.to_string()]).into() }).collect();
+        let retries = picker("test-retries", None, None, times, self.settings.retries.min(3), cx, |this, ix, _, cx| {
+            this.settings.retries = ix;
+            this.touch(cx);
+        })
+        .into_any_element();
+        let view = cx.entity();
+        let export = Button::new("export-tests").ghost().small().icon(Glyph::Download).label(t("导出结果")).dropdown_caret(true).disabled(running || passed + failed == 0).dropdown_menu(move |menu, _, _| {
+            let item = |label: &'static str, table: bool| {
+                let view = view.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| view.update(cx, |this, cx| this.export_tests(table, window, cx)))
+            };
+            menu.item(item("JUnit XML", false)).item(item("CSV", true))
+        });
+        let again = Button::new("run-failed").ghost().small().icon(Glyph::RotateCcwClock).label(t("重跑失败的")).disabled(running || failed == 0).on_click(cx.listener(|this, _, window, cx| this.run_tests(true, window, cx)));
+        let tools = h_flex().px_6().pb_3().gap_2().flex_shrink_0().child(scope).child(retries).child(div().flex_1()).child(again).child(export);
         let bars = h_flex().flex_1().gap(px(3.)).children(results.iter().map(|r| {
             div().flex_1().h(px(6.)).rounded_full().bg(match r {
                 Some(r) if r.problem.is_none() => good,
@@ -59,6 +93,7 @@ impl Roundtrip {
             let result = self.runner.results.get(&id);
             let (text, color) = match result {
                 _ if self.runner.now == Some(id) => (t("发送中").to_string(), muted),
+                Some(RunResult { problem: None, retried: 1.., .. }) => (t("重试后通过").to_string(), good),
                 Some(RunResult { problem: None, .. }) => (t("通过").to_string(), good),
                 Some(RunResult { problem: Some(why), .. }) => (tr(why), bad),
                 None => (t("未运行").to_string(), muted),
@@ -101,6 +136,7 @@ impl Roundtrip {
         v_flex()
             .size_full()
             .child(head)
+            .child(tools)
             .child(h_flex().px_6().pb_5().gap_8().border_b_1().border_color(line).child(number(passed, t("通过"), good)).child(number(failed, t("失败"), bad)).child(bars))
             .child(v_flex().id("tests").flex_1().min_h_0().overflow_y_scroll().children(rows))
     }

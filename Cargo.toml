@@ -16,6 +16,9 @@ indexmap = { version = "2", features = ["serde"] }
 lsp-types = "0.97"
 dirs = "6"
 base64 = "0.23"
+# 签名用的内置函数；这两个别的库已经带进来了
+ring = "0.17"
+md-5 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"

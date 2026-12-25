@@ -83,7 +83,7 @@ impl std::ops::Deref for Body {
 }
 
 impl Body {
-    fn pieces(&self) -> Vec<Piece> {
+    pub fn pieces(&self) -> Vec<Piece> {
         let (boundary, parts) = match self {
             Self::Text(text) => return vec![Piece::Text(text.clone())],
             Self::File(path) => return vec![Piece::File(path.clone())],
@@ -383,7 +383,7 @@ impl Stop {
         self.socket.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         if self.flag.load(Ordering::Relaxed) { Err("已取消".into()) } else { Ok(()) }
     }
 
@@ -951,6 +951,17 @@ fn keep(mut emit: impl FnMut(Event) -> bool + Send + 'static, run: impl FnOnce(&
 pub fn live(request: Request, net: impl Into<Net>, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
     let net = net.into();
     keep(emit, move |stop, inbox, emit| run_ws(&request, &net, stop, inbox, emit))
+}
+
+/// 连接之前先准备好 Authorization，比如去换一个新的令牌；这一步也在后台线程里做。
+pub fn live_with(mut request: Request, net: Net, ready: impl FnOnce(&Net) -> Result<String, String> + Send + 'static, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+    keep(emit, move |stop, inbox, emit| {
+        request.headers.push(("Authorization".into(), ready(&net)?));
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        run_ws(&request, &net, stop, inbox, emit)
+    })
 }
 
 /// 接着读一个已经打开的事件流。

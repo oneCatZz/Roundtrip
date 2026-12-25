@@ -1,8 +1,9 @@
-//! 识别并导入 cURL、Postman 集合和 OpenAPI（JSON 或 YAML），以及导出 cURL。
+//! 识别要导入的内容，读 cURL、Postman 集合和 OpenAPI（JSON 或 YAML），以及导出 cURL。别的工具的格式在 foreign 里。
 
 use crate::{
+    foreign,
     http::{Body, Piece},
-    model::{Auth, AuthKind, BodyKind, Endpoint, Field, Pair, Protocol},
+    model::{Auth, AuthKind, BodyKind, Endpoint, Field, Grant, OAuth, Pair, Protocol},
 };
 use serde_json::Value;
 
@@ -19,6 +20,10 @@ pub fn parse(text: &str) -> Result<Vec<Endpoint>, String> {
     if is_curl(text) {
         return curl(text).map(|e| vec![e]);
     }
+    if foreign::is_bru(text) {
+        let list = foreign::bru(text);
+        return if list.is_empty() { Err("文件能读，但里面没有接口".into()) } else { Ok(list) };
+    }
     let doc: Value = match serde_json::from_str(text) {
         Ok(doc) => doc,
         Err(_) => serde_yaml_ng::from_str(text).map_err(|_| UNKNOWN)?,
@@ -27,16 +32,22 @@ pub fn parse(text: &str) -> Result<Vec<Endpoint>, String> {
         openapi(&doc)
     } else if doc["item"].is_array() {
         postman(&doc)
+    } else if doc["log"]["entries"].is_array() {
+        foreign::har(&doc)
+    } else if doc["resources"].is_array() || doc["type"].as_str().is_some_and(|kind| kind.starts_with("collection.insomnia.rest")) {
+        foreign::insomnia(&doc)
+    } else if doc["items"].is_array() {
+        foreign::bruno(&doc)
     } else {
         return Err(UNKNOWN.into());
     };
     if list.is_empty() { Err("文件能读，但里面没有接口".into()) } else { Ok(list) }
 }
 
-const UNKNOWN: &str = "认不出这段内容，请粘贴 cURL 命令、Postman 集合或 OpenAPI 文档";
+const UNKNOWN: &str = "认不出这段内容，支持 cURL、OpenAPI、HAR，以及 Postman、Insomnia 和 Bruno 导出的内容";
 
 /// 把地址里的查询参数拆出来。
-fn split_query(url: &str) -> (String, Vec<Pair>) {
+pub fn split_query(url: &str) -> (String, Vec<Pair>) {
     let Some((base, query)) = url.split_once('?') else { return (url.into(), vec![]) };
     let query = query.split('#').next().unwrap_or_default();
     let pairs = query.split('&').filter(|p| !p.is_empty()).map(|p| {
@@ -80,14 +91,14 @@ pub fn percent(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.into())
 }
 
-fn pretty(text: &str) -> String {
+pub fn pretty(text: &str) -> String {
     match serde_json::from_str::<Value>(text) {
         Ok(value) if value.is_object() || value.is_array() => serde_json::to_string_pretty(&value).unwrap_or_default(),
         _ => text.into(),
     }
 }
 
-fn path_name(url: &str) -> String {
+pub fn path_name(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     match rest.split_once('/') {
         Some((_, path)) if !path.is_empty() => format!("/{path}"),
@@ -315,7 +326,7 @@ pub fn to_curl(request: &crate::http::Request) -> String {
 
 // ---- Postman ----
 
-fn text(value: &Value) -> String {
+pub fn text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         other => crate::model::plain(other),
@@ -349,7 +360,7 @@ fn walk(items: Option<&Vec<Value>>, folder: &str, auth: &Value, depth: usize, ou
         if request["url"]["query"].is_array() {
             params = rows(&request["url"]["query"]);
         }
-        let mut e = Endpoint { folder: folder.into(), name: name.into(), method: request["method"].as_str().unwrap_or("GET").to_uppercase(), url, params, headers: rows(&request["header"]), ..Default::default() };
+        let mut e = Endpoint { folder: folder.into(), name: name.into(), method: request["method"].as_str().unwrap_or("GET").to_uppercase(), url, params, headers: rows(&request["header"]), note: request["description"].as_str().or(request["description"]["content"].as_str()).unwrap_or_default().into(), ..Default::default() };
         let body = &request["body"];
         match body["mode"].as_str() {
             Some("graphql") => {
@@ -392,6 +403,18 @@ fn walk(items: Option<&Vec<Value>>, folder: &str, auth: &Value, depth: usize, ou
             Some("bearer") => Auth { kind: AuthKind::Bearer, name: String::new(), secret: field("bearer", "token") },
             Some("basic") => Auth { kind: AuthKind::Basic, name: field("basic", "username"), secret: field("basic", "password") },
             Some("apikey") if field("apikey", "in") != "query" => Auth { kind: AuthKind::Key, name: field("apikey", "key"), secret: field("apikey", "value") },
+            Some("noauth") => Auth { kind: AuthKind::None, ..Default::default() },
+            Some("oauth2") => {
+                let (get, code) = (|key: &str| field("oauth2", key), field("oauth2", "grant_type").starts_with("authorization_code"));
+                if get("accessTokenUrl").is_empty() {
+                    // 只留下了一个现成的令牌
+                    Auth { kind: AuthKind::Bearer, name: String::new(), secret: get("accessToken") }
+                } else {
+                    let grant = if code { Grant::Code } else { Grant::Client };
+                    e.oauth = OAuth { grant, token_url: get("accessTokenUrl"), auth_url: get("authUrl"), scope: get("scope"), basic: get("client_authentication") != "body", ..Default::default() };
+                    Auth { kind: AuthKind::OAuth2, name: get("clientId"), secret: get("clientSecret") }
+                }
+            }
             _ => Auth::default(),
         };
         out.push(e);
@@ -419,7 +442,7 @@ fn openapi(doc: &Value) -> Vec<Endpoint> {
             };
             // {id} 变成 {{id}}，发送前就能看出缺哪个值
             let url = format!("{base}{}", path.replace('{', "{{").replace('}', "}}"));
-            let mut e = Endpoint { folder, name, method: method.to_uppercase(), url, ..Default::default() };
+            let mut e = Endpoint { folder, name, method: method.to_uppercase(), url, note: text(&op["description"]), ..Default::default() };
             let shared = item["parameters"].as_array().into_iter().flatten();
             for p in shared.chain(op["parameters"].as_array().into_iter().flatten()).map(|p| resolve(doc, p)) {
                 let schema = resolve(doc, &p["schema"]);

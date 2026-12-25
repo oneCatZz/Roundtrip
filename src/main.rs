@@ -7,6 +7,7 @@ mod codegen;
 mod cookies;
 #[cfg(test)]
 mod demo;
+mod foreign;
 mod funcs;
 mod hints;
 mod history;
@@ -16,8 +17,10 @@ mod import;
 mod lines;
 mod model;
 mod net;
+mod oauth;
 mod pages;
 mod projects;
+mod report;
 mod request;
 mod response;
 mod secrets;
