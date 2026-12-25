@@ -7,6 +7,8 @@ mod codegen;
 mod cookies;
 #[cfg(test)]
 mod demo;
+mod funcs;
+mod hints;
 mod history;
 mod http;
 mod i18n;

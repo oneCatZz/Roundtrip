@@ -3,6 +3,7 @@
 use crate::{
     app::*,
     codegen,
+    hints,
     http::Phase,
     i18n::{t, tf},
     import,
@@ -106,7 +107,7 @@ impl Roundtrip {
             .px(px(5.))
             .gap_1()
             .child(method)
-            .child(div().flex_1().min_w_0().font_family(mono).child(Input::new(&self.url).appearance(false).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
+            .child(div().flex_1().min_w_0().font_family(mono).child(hints::marked(Input::new(&self.url), &Rc::new(self.vars())).appearance(false).list(&self.url_picks).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
             .child(more)
             .child(send.on_click(cx.listener(|this, _, window, cx| this.send(window, cx))))
     }
@@ -180,7 +181,10 @@ impl Roundtrip {
         let mut from = 0;
         while let Some(start) = url[from..].find("{{").map(|i| i + from) {
             let Some(end) = url[start..].find("}}").map(|i| i + start + 2) else { break };
-            marks.push((start..end, undefined));
+            // 内置函数发送时才算，这里显示名字，不算没有值
+            if !crate::funcs::exists(url[start + 2..end - 2].trim()) {
+                marks.push((start..end, undefined));
+            }
             from = end;
         }
         div()
@@ -639,7 +643,7 @@ impl Roundtrip {
             return window.push_notification(toast(notification::NotificationType::Warning, tf("变量 {} 在当前环境里没有值", &[&format!("{{{{{name}}}}}")])), cx);
         }
         if let Some(live) = self.current.and_then(|id| self.streams.get(&id)).and_then(|s| s.live.as_ref()) {
-            live.send(crate::model::substitute(&text, &vars));
+            live.send(crate::model::expand(&text, &vars));
         }
     }
 
@@ -653,6 +657,7 @@ impl Roundtrip {
         let multipart = kind == Rows::Form && self.kind == BodyKind::Multipart;
         let added = self.auto_type(cx).filter(|_| kind == Rows::Headers);
         let view = cx.entity();
+        let vars = Rc::new(self.vars());
         v_flex()
             .id(id)
             .size_full()
@@ -666,8 +671,12 @@ impl Roundtrip {
                     let tip = if path.is_empty() { label.clone() } else { path };
                     Button::new(("file", key)).outline().small().max_w_full().icon(Glyph::File).label(label).tooltip(tip).on_click(cx.listener(move |this, _, window, cx| this.pick_files(Some(key), window, cx))).into_any_element()
                 } else {
-                    Input::new(&row.value).appearance(false).small().into_any_element()
+                    let options = if kind == Rows::Headers { hints::values(&row.name.read(cx).value()) } else { vec![] };
+                    let menu = (!options.is_empty()).then(|| choices(("value-choices", key), t("常用的值"), options, &row.value));
+                    hints::marked(Input::new(&row.value), &vars).appearance(false).small().list(&row.picks).when_some(menu, |e, menu| e.suffix(menu)).into_any_element()
                 };
+                let menu = (kind == Rows::Headers).then(|| choices(("name-choices", key), t("常用的请求头"), hints::names(), &row.name));
+                let name = hints::marked(Input::new(&row.name), &vars).appearance(false).small().list(&row.names).when_some(menu, |e, menu| e.suffix(menu));
                 line(cx)
                     .id((id, key))
                     .child(Checkbox::new(("on", key)).accessibility_label(t("启用这一行")).checked(row.on).on_change(cx.listener(move |this, on, _, cx| {
@@ -682,7 +691,7 @@ impl Roundtrip {
                             .min_w_0()
                             .font_family(mono.clone())
                             .when(!row.on, |e| e.opacity(0.5))
-                            .child(div().w(relative(0.4)).child(Input::new(&row.name).appearance(false).small()))
+                            .child(div().w(relative(0.4)).child(name))
                             .child(div().flex_1().min_w_0().overflow_hidden().child(value)),
                     )
                     .children(multipart.then(|| Self::field_menu(view.clone(), row)))
@@ -696,7 +705,8 @@ impl Roundtrip {
                 Rows::Headers => t("添加请求头"),
                 Rows::Form => t("添加字段"),
             }).on_click(cx.listener(move |this, _, window, cx| {
-                let row = this.row(&Pair::new("", ""), window, cx);
+                let blank = Pair::new("", "");
+                let row = if kind == Rows::Headers { this.header_row(&blank, window, cx) } else { this.row(&blank, window, cx) };
                 row.name.update(cx, |s, cx| s.focus(window, cx));
                 this.rows(kind).push(row);
                 cx.notify();
@@ -821,6 +831,7 @@ impl Roundtrip {
 
     fn auth_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let vars = Rc::new(self.vars());
         let kinds = [t("无"), "Bearer Token".into(), "Basic".into(), "API Key".into()];
         let (name, secret) = match self.auth {
             AuthKind::None => (None, None),
@@ -833,6 +844,7 @@ impl Roundtrip {
             this.reveal_auth = !this.reveal_auth;
             let masked = !this.reveal_auth;
             this.auth_secret.update(cx, |s, cx| s.set_masked(masked, window, cx));
+            hints::mark(&this.auth_secret, cx);
             cx.notify();
         }));
         v_flex()
@@ -843,10 +855,21 @@ impl Roundtrip {
                 this.auth = AuthKind::ALL[*ix];
                 this.touch(cx);
             }))))
-            .children(name.map(|label| field(label, Input::new(&self.auth_name))))
-            .children(secret.map(|label| field(label, Input::new(&self.auth_secret).suffix(reveal))))
+            .children(name.map(|label| field(label, hints::marked(Input::new(&self.auth_name), &vars).list(&self.name_picks))))
+            .children(secret.map(|label| field(label, hints::marked(Input::new(&self.auth_secret), &vars).list(&self.secret_picks).suffix(reveal))))
             .child(div().text_color(muted).child(if self.auth == AuthKind::None { t("这个请求不带鉴权信息。") } else { t("可以用 {{变量}} 引用。直接填写的密钥存进系统钥匙串，不会写进集合文件。") }))
     }
+}
+
+/// 输入框右边的下拉按钮，选一项就换掉整个内容。
+fn choices(id: (&'static str, usize), tip: SharedString, options: Vec<&'static str>, target: &Entity<input::InputState>) -> impl IntoElement + use<> {
+    let target = target.clone();
+    Button::new(id).ghost().xsmall().icon(IconName::ChevronDown).tooltip(tip).dropdown_menu(move |menu, _, _| {
+        options.iter().fold(menu.scrollable(true).max_h(px(320.)).max_w(px(460.)), |menu, option| {
+            let (target, option) = (target.clone(), *option);
+            menu.item(PopupMenuItem::new(option).on_click(move |_, window, cx| target.update(cx, |s, cx| s.replace_all(option, window, cx))))
+        })
+    })
 }
 
 /// 路径的最后一段。

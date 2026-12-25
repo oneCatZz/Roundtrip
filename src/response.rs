@@ -17,7 +17,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
-        input::{Editor, Input},
+        input::{Editor, EditorState, Input},
         menu::{DropdownMenu as _, PopupMenuItem},
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableState},
@@ -39,6 +39,15 @@ const INSTANT: usize = 128 * 1024;
 const CSV: usize = 20 * 1024 * 1024;
 /// 按 JSON 处理、整个复制到剪贴板的上限。
 pub const HANDLED: usize = 64 * 1024 * 1024;
+
+/// 消息超过这么长，就换成只画看得见的行的控件；一次画完整条，每次重绘都要重新排版。
+const INLINE: usize = 8 * 1024;
+
+/// 展开的长消息。
+pub enum Big {
+    Editor(Entity<EditorState>),
+    Lines(Lines),
+}
 
 #[derive(Default)]
 pub struct Grid {
@@ -837,17 +846,31 @@ impl Roundtrip {
             .cursor_pointer()
             .hover(|e| e.bg(theme.accent))
             .child(Icon::new(if message.open { IconName::ChevronDown } else { IconName::ChevronRight }).size_3().text_color(muted))
-            .on_click(cx.listener(move |this, _, _, cx| this.edit_message(key, |m| m.open = !m.open, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.edit_message(key, |m| m.open = !m.open, window, cx)));
         if !message.open {
             return line.into_any_element();
         }
         let text = text.into_owned();
-        let value = serde_json::from_str::<Value>(&text).ok().filter(|v| v.is_object() || v.is_array());
-        let body = match &value {
-            Some(value) if !message.raw => serde_json::to_string_pretty(value).unwrap_or_default(),
-            _ => text.clone(),
+        let font = self.code_font(cx);
+        let (json, content) = match &message.big[message.raw as usize] {
+            Some(big) => {
+                let view = match big {
+                    Big::Editor(state) => Editor::new(state).font(font).appearance(false).readonly(true).h_full().aria_label(t("消息")).into_any_element(),
+                    Big::Lines(lines) => lines.view(font, t("消息"), cx).into_any_element(),
+                };
+                (message.json, div().id(("message-body", key)).h(px(480.)).child(view).into_any_element())
+            }
+            None => {
+                let value = serde_json::from_str::<Value>(&text).ok().filter(|v| v.is_object() || v.is_array());
+                let body = match &value {
+                    Some(value) if !message.raw => serde_json::to_string_pretty(value).unwrap_or_default(),
+                    _ => text.clone(),
+                };
+                let styles = if value.is_some() { json_colors(&body, cx) } else { vec![] };
+                let view = div().px_2().font(font).text_size(px(self.settings.code.size)).child(StyledText::new(body).with_highlights(styles));
+                (value.is_some(), view.into_any_element())
+            }
         };
-        let styles = if value.is_some() { json_colors(&body, cx) } else { vec![] };
         let detail = v_flex()
             .bg(cx.theme().muted)
             .border_b_1()
@@ -857,23 +880,45 @@ impl Roundtrip {
             .child(
                 h_flex()
                     .justify_between()
-                    .when(value.is_some(), |e| {
-                        e.child(TabBar::new(("message-view", key)).segmented().small().selected_index(message.raw as usize).children([t("格式化"), t("原文")]).on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                    .when(json, |e| {
+                        e.child(TabBar::new(("message-view", key)).segmented().small().selected_index(message.raw as usize).children([t("格式化"), t("原文")]).on_click(cx.listener(move |this, ix: &usize, window, cx| {
                             let raw = *ix == 1;
-                            this.edit_message(key, |m| m.raw = raw, cx);
+                            this.edit_message(key, |m| m.raw = raw, window, cx);
                         })))
                     })
                     .child(Button::new(("copy-message", key)).ghost().small().label(t("复制")).on_click(cx.listener(move |this, _, window, cx| this.copy(text.clone(), "已复制", window, cx)))),
             )
-            .child(div().px_2().font(self.code_font(cx)).text_size(px(self.settings.code.size)).child(StyledText::new(body).with_highlights(styles)));
+            .child(content);
         v_flex().child(line).child(detail).into_any_element()
     }
 
-    fn edit_message(&mut self, key: usize, change: impl FnOnce(&mut Message), cx: &mut Context<Self>) {
-        if let Some(message) = self.current.and_then(|id| self.streams.get_mut(&id)).and_then(|s| s.messages.iter_mut().find(|m| m.id == key)) {
-            change(message);
-        }
+    fn edit_message(&mut self, key: usize, change: impl FnOnce(&mut Message), window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        let Some(message) = self.current.and_then(|id| self.streams.get_mut(&id)).and_then(|s| s.messages.iter_mut().find(|m| m.id == key)) else { return };
+        change(message);
+        if !message.open {
+            message.big = [None, None];
+            return;
+        }
+        let (Event::In(_, source) | Event::Out(source)) = &message.event else { return };
+        let slot = &mut message.big[message.raw as usize];
+        if source.len() <= INLINE || slot.is_some() {
+            return;
+        }
+        // 两种样子各整理一次，来回切换时直接用
+        message.json = source.trim_start().starts_with(['{', '[']) && serde_json::from_str::<serde::de::IgnoredAny>(source).is_ok();
+        let mut out = vec![];
+        if message.raw || !message.json || lines::pretty(source.as_bytes(), &mut out).is_err() {
+            out = source.clone().into_bytes();
+        }
+        *slot = match text(out.into()) {
+            Ready::Text(value) => {
+                let language = if message.json { "json" } else { "text" };
+                Some(Big::Editor(cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).folding(true).indent_guides(false).soft_wrap(true).default_value(value))))
+            }
+            Ready::Lines(index) => Some(Big::Lines(Lines::new(index))),
+            _ => None,
+        };
     }
 }
 

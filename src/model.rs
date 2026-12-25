@@ -1,6 +1,6 @@
 //! 接口、环境和断言，以及它们的 TOML 文件格式。
 
-use crate::http::Response;
+use crate::{funcs, http::Response};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -313,14 +313,23 @@ pub type Vars = IndexMap<String, String>;
 
 /// 替换 `{{名称}}`；没有定义的原样保留。
 pub fn substitute(text: &str, vars: &Vars) -> String {
+    fill(text, |name| vars.get(name).cloned())
+}
+
+/// 发送时用：变量以外，内置函数也换成算出来的值，每一处各算一次。
+pub fn expand(text: &str, vars: &Vars) -> String {
+    fill(text, |name| vars.get(name).cloned().or_else(|| funcs::call(name)))
+}
+
+fn fill(text: &str, value: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
         let Some(len) = rest[start + 2..].find("}}") else { break };
         let end = start + 2 + len + 2;
         out.push_str(&rest[..start]);
-        match vars.get(rest[start + 2..end - 2].trim()) {
-            Some(value) => out.push_str(value),
+        match value(rest[start + 2..end - 2].trim()) {
+            Some(value) => out.push_str(&value),
             None => out.push_str(&rest[start..end]),
         }
         rest = &rest[end..];
@@ -334,7 +343,7 @@ pub fn missing<'a>(text: &'a str, vars: &Vars) -> Option<&'a str> {
     while let Some(start) = rest.find("{{") {
         let len = rest[start + 2..].find("}}")?;
         let name = rest[start + 2..start + 2 + len].trim();
-        if is_name(name) && !vars.contains_key(name) {
+        if is_name(name) && !vars.contains_key(name) && !funcs::exists(name) {
             return Some(name);
         }
         rest = &rest[start + 2 + len + 2..];

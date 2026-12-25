@@ -3,7 +3,8 @@
 use crate::{
     cookies::{self, Jar},
     history::{self, History, Visit},
-    http::{self, Event, Hop, Live, Response, Sent},
+    hints::{self, Picks, Place},
+    http::{self, Event, Hop, Live, Phase, Response, Sent},
     i18n::{t, tf, tr},
     import,
     model::{self, Assert, Auth, AuthKind, BodyKind, Checked, Endpoint, Extract, Extracted, Field, Op, Pair, Protocol, Vars},
@@ -16,7 +17,8 @@ use crate::{
 use futures_util::StreamExt as _;
 use gpui_kit::{
     component::{
-        input::{EditorState, InputEvent, InputState},
+        input::{EditorState, InputEvent, InputState, TextDecorationCollection},
+        list::ListState,
         table::TableState,
         tree::{TreeEvent, TreeItem, TreeState},
         *,
@@ -25,6 +27,7 @@ use gpui_kit::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -48,6 +51,9 @@ pub struct Row {
     pub on: bool,
     pub name: Entity<InputState>,
     pub value: Entity<InputState>,
+    pub picks: Entity<ListState<Picks>>,
+    /// 名称的联想。
+    pub names: Entity<ListState<Picks>>,
     /// 表单里选了文件的一项，`value` 是路径。
     pub file: bool,
     /// 表单里这一项自己的 Content-Type。
@@ -129,6 +135,9 @@ pub struct Message {
     pub at: String,
     pub open: bool,
     pub raw: bool,
+    /// 内容很长的消息展开后才有：是不是 JSON，以及格式化和原文各自的内容。
+    pub json: bool,
+    pub big: [Option<crate::response::Big>; 2],
 }
 
 /// 一个长连接和它收到的内容；断开后内容还在。HTTP 请求只有响应是事件流时才有。
@@ -138,6 +147,11 @@ pub struct Stream {
     pub connected: bool,
     pub messages: Vec<Message>,
     task: Option<Task<()>>,
+    /// 事件流从什么时候开始收，收完就清空；以及定时更新耗时的任务。
+    since: Option<Instant>,
+    timer: Option<Task<()>>,
+    /// 对应的历史记录。
+    visit: Option<usize>,
 }
 
 /// 发出去这么久还没有响应，“发送”才变成“取消”；在这之前再点多半是连点，不能当成取消。
@@ -201,6 +215,7 @@ pub struct Roundtrip {
 
     pub method: String,
     pub url: Entity<InputState>,
+    pub url_picks: Entity<ListState<Picks>>,
     pub params: Vec<Row>,
     pub headers: Vec<Row>,
     pub kind: BodyKind,
@@ -213,13 +228,17 @@ pub struct Roundtrip {
     pub auth: AuthKind,
     pub auth_name: Entity<InputState>,
     pub auth_secret: Entity<InputState>,
+    pub name_picks: Entity<ListState<Picks>>,
+    pub secret_picks: Entity<ListState<Picks>>,
     pub reveal_auth: bool,
     pub body: Entity<EditorState>,
     pub variables: Entity<EditorState>,
+    /// 这两个编辑器里标出来的 `{{名称}}`。
+    marks: [TextDecorationCollection; 2],
     pub source: Entity<EditorState>,
     pub req_tab: ReqTab,
     /// 上次载入的协议；换了协议就回到第一个标签。
-    loaded: Protocol,
+    pub loaded: Protocol,
     pub tab_scroll: ScrollHandle,
 
     pub exchanges: HashMap<usize, Exchange>,
@@ -269,24 +288,41 @@ impl Roundtrip {
             cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).folding(true).indent_guides(false).soft_wrap(true))
         };
         let (body, variables, response) = (editor("json", window, cx), editor("json", window, cx), editor("json", window, cx));
+        let marks = [(&body, true), (&variables, false)].map(|(state, query)| {
+            let completer = Rc::new(hints::Completer { view: cx.weak_entity(), query });
+            state.update(cx, |s, cx| {
+                s.lsp_mut().completion_provider = Some(completer.clone());
+                s.lsp_mut().hover_provider = Some(completer);
+                s.lsp_mut().completion_menu.max_width = px(320.);
+                s.create_decorations_collection(vec![], cx)
+            })
+        });
+        let url_picks = hints::picks(&url, Place::Url, window, cx);
+        let name_picks = hints::picks(&auth_name, Place::Text, window, cx);
+        let secret_picks = hints::picks(&auth_secret, Place::Secret, window, cx);
         let source = editor("text", window, cx);
         let grid = cx.new(|cx| TableState::new(crate::response::Grid::default(), window, cx).sortable(false).col_movable(false));
         let prefs = Prefs::new(&settings, &fonts, window, cx);
 
         let edited = |this: &mut Self, _: Entity<EditorState>, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
+                this.mark_editors(cx);
                 this.touch(cx);
             }
         };
-        let typed = |this: &mut Self, _: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
+        let typed = |this: &mut Self, state: Entity<InputState>, event: &InputEvent, cx: &mut Context<Self>| {
             if matches!(event, InputEvent::Change) {
+                hints::mark(&state, cx);
                 this.touch(cx);
             }
         };
         let events = vec![
-            cx.subscribe_in(&url, window, |this, _, event, window, cx| match event {
+            cx.subscribe_in(&url, window, |this, state, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.send(window, cx),
-                InputEvent::Change => this.touch(cx),
+                InputEvent::Change => {
+                    hints::mark(state, cx);
+                    this.touch(cx);
+                }
                 _ => {}
             }),
             cx.subscribe_in(&filter, window, |this, _, event, _, cx| {
@@ -367,6 +403,7 @@ impl Roundtrip {
             versus: None,
             method: "GET".into(),
             url,
+            url_picks,
             params: vec![],
             headers: vec![],
             kind: BodyKind::None,
@@ -379,9 +416,12 @@ impl Roundtrip {
             auth: AuthKind::None,
             auth_name,
             auth_secret,
+            name_picks,
+            secret_picks,
             reveal_auth: false,
             body,
             variables,
+            marks,
             source,
             req_tab: ReqTab::Params,
             loaded: Protocol::Http,
@@ -526,6 +566,8 @@ impl Roundtrip {
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.autosave = None;
         self.store(cx);
+        // 变量的值或主题可能变了
+        self.mark_editors(cx);
         // 先读一次，没变就不去写钥匙串
         let password = self.prefs.proxy_password(cx);
         if self.settings.network.proxy == ProxyMode::Manual && self.ws.secrets.get(store::PROXY_KEY).unwrap_or_default() != password {
@@ -548,6 +590,15 @@ impl Roundtrip {
         });
     }
 
+    /// 标出请求体和 GraphQL 变量里的 `{{名称}}`。
+    fn mark_editors(&self, cx: &mut Context<Self>) {
+        let vars = self.vars();
+        for (state, marks) in [&self.body, &self.variables].into_iter().zip(&self.marks) {
+            let list = hints::decorations(&state.read(cx).value(), &vars, cx);
+            marks.set(list, cx);
+        }
+    }
+
     fn input(&mut self, text: &str, hint: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         let state = cx.new(|cx| InputState::new(window, cx).placeholder(t(hint)).default_value(text.to_string()));
         self.row_events.push(cx.subscribe(&state, |this, _, event, cx| {
@@ -560,7 +611,24 @@ impl Roundtrip {
 
     pub fn row(&mut self, pair: &Pair, window: &mut Window, cx: &mut Context<Self>) -> Row {
         self.next += 1;
-        Row { id: self.next, on: pair.on, name: self.input(&pair.name, "名称", window, cx), value: self.input(&pair.value, "值", window, cx), file: false, mime: String::new() }
+        let (name, value) = (self.input(&pair.name, "名称", window, cx), self.input(&pair.value, "值", window, cx));
+        for state in [&name, &value] {
+            hints::mark(state, cx);
+            self.row_events.push(cx.subscribe(state, |_, state, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    hints::mark(&state, cx);
+                }
+            }));
+        }
+        let (names, picks) = (hints::picks(&name, Place::Text, window, cx), hints::picks(&value, Place::Text, window, cx));
+        Row { id: self.next, on: pair.on, name, value, names, picks, file: false, mime: String::new() }
+    }
+
+    pub fn header_row(&mut self, pair: &Pair, window: &mut Window, cx: &mut Context<Self>) -> Row {
+        let mut row = self.row(pair, window, cx);
+        row.picks = hints::picks(&row.value, Place::HeaderValue(row.name.clone()), window, cx);
+        row.names = hints::picks(&row.name, Place::HeaderName, window, cx);
+        row
     }
 
     pub fn form_row(&mut self, field: &Field, window: &mut Window, cx: &mut Context<Self>) -> Row {
@@ -614,16 +682,17 @@ impl Roundtrip {
         self.file = endpoint.file.clone();
         self.auth = endpoint.auth.kind;
         self.reveal_auth = false;
-        self.url.update(cx, |s, cx| s.set_value(endpoint.url, window, cx));
-        self.auth_name.update(cx, |s, cx| s.set_value(endpoint.auth.name, window, cx));
+        self.url.update(cx, |s, cx| s.set_value(hints::tokens(&endpoint.url, 0), window, cx));
+        self.auth_name.update(cx, |s, cx| s.set_value(hints::tokens(&endpoint.auth.name, 0), window, cx));
         self.auth_secret.update(cx, |s, cx| {
             s.set_masked(true, window, cx);
             s.set_value(endpoint.auth.secret, window, cx);
         });
         self.body.update(cx, |s, cx| s.set_value(endpoint.body, window, cx));
         self.variables.update(cx, |s, cx| s.set_value(endpoint.variables, window, cx));
+        self.mark_editors(cx);
         self.params = endpoint.params.iter().map(|p| self.row(p, window, cx)).collect();
-        self.headers = endpoint.headers.iter().map(|p| self.row(p, window, cx)).collect();
+        self.headers = endpoint.headers.iter().map(|p| self.header_row(p, window, cx)).collect();
         self.asserts = endpoint.asserts.iter().map(|a| self.assert_row(a, window, cx)).collect();
         self.extracts = endpoint.extracts.iter().map(|x| self.extract_row(x, window, cx)).collect();
         self.stay = endpoint.stay;
@@ -985,10 +1054,14 @@ impl Roundtrip {
 
     /// 当前接口替换变量后的真实地址；`encode` 为假时保留可读的中文。
     pub fn resolved_url(endpoint: &Endpoint, vars: &Vars) -> String {
-        let mut url = model::substitute(endpoint.url.trim(), vars);
+        Self::address(endpoint, |text| model::substitute(text, vars))
+    }
+
+    fn address(endpoint: &Endpoint, fill: impl Fn(&str) -> String) -> String {
+        let mut url = fill(endpoint.url.trim());
         for p in endpoint.params.iter().filter(|p| p.on && !p.name.is_empty()) {
             url.push(if url.contains('?') { '&' } else { '?' });
-            url += &format!("{}={}", escape(&model::substitute(&p.name, vars)), escape(&model::substitute(&p.value, vars)));
+            url += &format!("{}={}", escape(&fill(&p.name)), escape(&fill(&p.value)));
         }
         url
     }
@@ -998,7 +1071,7 @@ impl Roundtrip {
         let sub = |text: &str| -> Result<String, String> {
             match model::missing(text, vars) {
                 Some(name) => Err(format!("变量 {{{{{name}}}}} 在当前环境里没有值")),
-                None => Ok(model::substitute(text, vars)),
+                None => Ok(model::expand(text, vars)),
             }
         };
         sub(&endpoint.url)?;
@@ -1021,7 +1094,7 @@ impl Roundtrip {
             AuthKind::Key if name.is_empty() => return Err("API Key 还没有填请求头名称".into()),
             AuthKind::Key => headers.push((name, secret)),
         }
-        let mut request = http::Request { method: endpoint.method.clone(), url: Self::resolved_url(endpoint, vars), headers, body: http::Body::default() };
+        let mut request = http::Request { method: endpoint.method.clone(), url: Self::address(endpoint, |text| model::expand(text, vars)), headers, body: http::Body::default() };
         match endpoint.protocol {
             Protocol::Http => {
                 let typed = request.headers.iter().position(|(k, _)| model::is_type(k));
@@ -1147,6 +1220,7 @@ impl Roundtrip {
                 if this.open.contains(&id) {
                     if let Some(feed) = feed {
                         this.attach(id, |emit| http::follow(feed, emit), window, cx);
+                        this.time_stream(id, cx);
                     }
                     this.exchanges.insert(id, exchange);
                 } else {
@@ -1344,7 +1418,48 @@ impl Roundtrip {
         cx.notify();
     }
 
+    /// 事件流还在收，耗时就接着算，隔一会儿更新一次界面。
+    fn time_stream(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+        stream.since = Some(Instant::now());
+        // 刚记下的就是这一次
+        stream.visit = self.history.visits.first().map(|v| v.key);
+        stream.timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let going = this.update(cx, |this, cx| {
+                    this.lap_stream(id);
+                    if this.current == Some(id) {
+                        cx.notify();
+                    }
+                });
+                if going.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// 把收事件用掉的时间算进这次请求的“下载”。
+    fn lap_stream(&mut self, id: usize) {
+        let Some(took) = self.streams.get(&id).and_then(|s| s.since).map(|since| since.elapsed()) else { return };
+        if let Some(Exchange::Done(outcome)) = self.exchanges.get_mut(&id) {
+            let timing = &mut outcome.response.timing;
+            timing.retain(|(phase, _)| *phase != Phase::Download);
+            timing.push((Phase::Download, took));
+        }
+    }
+
     fn push_message(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+        if matches!(event, Event::Closed(_)) {
+            self.lap_stream(id);
+            if let Some(stream) = self.streams.get_mut(&id) {
+                (stream.since, stream.timer) = (None, None);
+                if let (Some(key), Some(Exchange::Done(outcome))) = (stream.visit.take(), self.exchanges.get(&id)) {
+                    drop(self.history.retime(key, outcome.response.timing.clone()));
+                }
+            }
+        }
         self.next += 1;
         let key = self.next;
         let Some(stream) = self.streams.get_mut(&id) else { return };
@@ -1353,7 +1468,7 @@ impl Roundtrip {
             Event::Closed(_) => (stream.connected, stream.live) = (false, None),
             _ => {}
         }
-        stream.messages.push(Message { id: key, event, at: clock("%H:%M:%S"), open: false, raw: false });
+        stream.messages.push(Message { id: key, event, at: clock("%H:%M:%S"), open: false, raw: false, json: false, big: [None, None] });
         // 条数和总大小都有上限，超过就从最早的丢起；最新一条总是留着
         let mut size: usize = stream.messages.iter().map(|m| m.event.size()).sum();
         let mut extra = 0;

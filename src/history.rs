@@ -225,6 +225,19 @@ impl History {
         })
     }
 
+    /// 事件流收完才知道一共用了多久，补到已经写好的那一条里；那一条删掉了就算了。
+    pub fn retime(&self, key: usize, timing: Vec<(Phase, Duration)>) -> oneshot::Receiver<io::Result<()>> {
+        let path = detail(&self.dir, key);
+        later(move || {
+            let Ok(data) = fs::read(&path) else { return Ok(()) };
+            let mut detail: Detail = serde_json::from_slice(&data)?;
+            if let Ok(reply) = &mut detail.result {
+                reply.timing = timing;
+            }
+            write_private(&path, &serde_json::to_vec(&detail)?)
+        })
+    }
+
     /// 读出一条的内容。写死的密钥没有存，用 `secret` 补上。
     pub fn load(&self, visit: &Visit, secret: String) -> oneshot::Receiver<Loaded> {
         let (dir, key, status) = (self.dir.clone(), visit.key, visit.status);
