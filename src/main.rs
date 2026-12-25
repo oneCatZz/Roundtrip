@@ -27,6 +27,7 @@ mod store;
 mod theme;
 #[cfg(windows)]
 mod tray;
+mod update;
 
 use app::Roundtrip;
 use gpui_kit::{component::TitleBar, *};

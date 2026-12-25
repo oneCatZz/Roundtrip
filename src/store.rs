@@ -131,6 +131,8 @@ pub struct Settings {
     pub ligatures: bool,
     pub window: Option<Frame>,
     pub network: Network,
+    /// 启动时检查有没有新版本。
+    pub check_updates: bool,
     pub projects: Vec<Project>,
     /// 当前项目的文件夹。下面几项也是当前项目的，切走时才存进 `projects`。
     pub workspace: PathBuf,
@@ -157,6 +159,7 @@ impl Default for Settings {
             ligatures: true,
             window: None,
             network: Network::default(),
+            check_updates: true,
             projects: vec![],
             workspace: dirs::home_dir().unwrap_or_default().join("Roundtrip"),
             env: String::new(),

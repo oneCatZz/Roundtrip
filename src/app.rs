@@ -265,6 +265,7 @@ pub struct Roundtrip {
     pub env_rows: Vec<EnvRow>,
     pub env_scroll: ScrollHandle,
     pub prefs: Prefs,
+    pub update: crate::update::Update,
 
     next: usize,
     warned: bool,
@@ -386,7 +387,12 @@ impl Roundtrip {
         // 提前把系统里信任的证书读好，第一次发送不用等
         cx.background_spawn(async { net::tls(false, "").ok() }).detach();
         // 提示要等窗口建好才能弹，所以载入集合放到下一轮
-        cx.defer_in(window, |this, window, cx| this.enter_workspace(window, cx));
+        cx.defer_in(window, |this, window, cx| {
+            this.enter_workspace(window, cx);
+            if this.settings.check_updates {
+                this.check_update(window, cx);
+            }
+        });
         Self {
             jar: Default::default(),
             settings,
@@ -445,6 +451,7 @@ impl Roundtrip {
             env_rows: vec![],
             env_scroll: ScrollHandle::new(),
             prefs,
+            update: Default::default(),
             next: 0,
             warned: false,
             fault: None,
@@ -1356,7 +1363,7 @@ impl Roundtrip {
     }
 
     /// 当前的网络设置。读证书可能要一点时间，所以返回一个函数，放到后台再执行。
-    fn network(&self, endpoint: &Endpoint, cx: &App) -> impl FnOnce() -> Result<Net, String> + Send + use<> {
+    pub fn network(&self, endpoint: &Endpoint, cx: &App) -> impl FnOnce() -> Result<Net, String> + Send + use<> {
         let (network, project) = (self.settings.network.clone(), self.settings.project().cloned().unwrap_or_default());
         let (follow, timeout) = (!endpoint.stay, endpoint.timeout.unwrap_or(network.timeout));
         let (password, jar) = (self.prefs.proxy_password(cx), (!project.no_cookies).then(|| self.jar.clone()));

@@ -7,6 +7,7 @@ use crate::{
     import,
     model::{Endpoint, Protocol},
     theme,
+    update::Update,
 };
 use gpui_kit::{
     assets::IconName as Glyph,
@@ -229,7 +230,15 @@ impl Roundtrip {
                     .child(tool("new", Glyph::Plus, t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx)))),
             )
             .child(div().flex_1().min_h_0().child(if self.show_history { self.history_list(cx).into_any_element() } else { self.tree(cx).into_any_element() }))
-            .child(v_flex().mt_2().pt_2().border_t_1().border_color(cx.theme().border).child(self.project_switch(cx)).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
+            .child(v_flex().mt_2().pt_2().border_t_1().border_color(cx.theme().border).children(self.update_row(cx)).child(self.project_switch(cx)).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
+    }
+
+    /// 有新版本时才出现，点一下就去下载。
+    fn update_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let Update::Found(release) = &self.update else { return None };
+        let (label, url, accent) = (SharedString::from(tf("有新版本 {}", &[&release.version])), release.package.clone(), theme::accent(cx.theme()));
+        let row = h_flex().id("nav-update").role(Role::Button).aria_label(label.clone()).h(px(30.)).px_2().gap_2().rounded(cx.theme().radius).cursor_pointer().hover(|e| e.bg(cx.theme().accent));
+        Some(row.text_color(accent).child(Icon::new(Glyph::Download).size_4()).child(label).on_click(move |_, _, cx| cx.open_url(&url)))
     }
 
     fn history_list(&self, cx: &mut Context<Self>) -> impl IntoElement {

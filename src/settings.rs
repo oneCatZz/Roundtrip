@@ -352,7 +352,8 @@ impl Roundtrip {
                             .child(Button::new("reload").outline().small().label(t("重新读取")).tooltip(t("在外面改过文件，比如 git pull 之后使用")).on_click(cx.listener(|this, _, window, cx| this.reopen(window, cx)))),
                     ),
                 cx,
-            ));
+            ))
+            .child(self.version_section(cx));
         v_flex()
             .size_full()
             .child(page_head(t("设置"), t("改动立即生效"), cx).max_w(px(900.)).child(Button::new("reset").outline().label(t("恢复默认外观")).on_click(cx.listener(|this, _, window, cx| this.reset_prefs(window, cx)))))
@@ -454,7 +455,7 @@ impl Roundtrip {
 /// 小号控件的高度；左边的标题用同样的高度，才能和控件对齐。
 const CONTROL: Rems = Rems(1.5);
 
-fn section(title: SharedString, content: impl IntoElement, cx: &App) -> impl IntoElement {
+pub fn section(title: SharedString, content: impl IntoElement, cx: &App) -> impl IntoElement {
     h_flex().items_start().py_5().gap_6().border_t_1().border_color(cx.theme().border).child(h_flex().w(px(110.)).min_h(CONTROL).flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().flex_1().min_w_0().child(content))
 }
 

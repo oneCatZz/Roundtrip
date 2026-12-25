@@ -8,6 +8,8 @@
 
 Mac 版用固定的自签名证书签名，升级到新版本后，钥匙串里存的密钥仍然可以直接读取，不会再弹窗询问。
 
+启动时会向 GitHub 查询有没有新版本，有的话在侧边栏底部提示，点一下在浏览器里下载，再手动安装。只查询版本号，不上传数据；可以在设置的“版本”里关掉，或者手动检查。
+
 维护者：证书以 `.p12` 的 base64 存放在仓库 Secrets `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD` 中，打包时由 `scripts/import-signing-certificate.sh` 导入临时钥匙串；没有这两个 Secret 时回退为 ad-hoc 签名，推送标签发布时则直接报错。
 
 ## 能做什么
@@ -71,6 +73,7 @@ Mac 上可以直接编译、签名并安装到 `/Applications`，然后重新打
 | `lines.rs` | 大文本的显示和搜索，JSON 排版和筛选 |
 | `model.rs` `store.rs` `secrets.rs` | 接口模型、文件读写、钥匙串 |
 | `import.rs` `codegen.rs` | 导入和导出、生成代码 |
+| `update.rs` | 检查更新 |
 | `theme.rs` `i18n.rs` `en.txt` | 配色字体、界面语言 |
 | `demo.rs` | 测试用的本机服务，不进正式程序 |
 
