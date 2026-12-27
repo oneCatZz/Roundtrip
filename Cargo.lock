@@ -6238,7 +6238,7 @@ dependencies = [
 
 [[package]]
 name = "roundtrip"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "brotli-decompressor",
@@ -6252,9 +6252,11 @@ dependencies = [
  "indexmap",
  "keyring",
  "lsp-types",
+ "md-5",
  "memmap2",
  "raw-window-handle",
  "regex",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",

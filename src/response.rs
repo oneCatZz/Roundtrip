@@ -8,7 +8,7 @@ use crate::{
     i18n::{t, tf, tr},
     import::percent,
     lines::{self, Index, Lines},
-    model::{Op, Protocol, is_secret, plain},
+    model::{self, Assert, Extract, Op, Protocol, is_secret, plain},
     request::{phase_color, phase_name},
     shell::{Route, elapsed, empty, header, panel, scene, segments, send_keys, status_color, toast, toast_with},
 };
@@ -18,7 +18,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
-        input::{Editor, EditorState, Input},
+        input::{Editor, EditorState, Input, default_context_menu},
         menu::{DropdownMenu as _, PopupMenuItem},
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableState},
@@ -600,7 +600,7 @@ impl Roundtrip {
                 "checks",
                 outcome.checks.iter().map(|(a, c)| {
                     let (mark, tone) = if c.ok { ("✓", cx.theme().green) } else { ("✕", cx.theme().red) };
-                    let what = if a.op == Op::Exists { format!("{} {}", a.source, t(a.op.label())) } else { format!("{} {} {}", a.source, t(a.op.label()), a.expect) };
+                    let what = if !a.op.expects() { format!("{} {}", a.source, t(a.op.label())) } else { format!("{} {} {}", a.source, t(a.op.label()), a.expect) };
                     let got = c.got.as_ref().map_or_else(|| t("没有这个值").to_string(), |g| tf("实际 {}", &[&g.chars().take(80).collect::<String>()]));
                     row(cx).child(div().text_color(tone).child(mark)).child(div().flex_1().min_w_0().child(what)).child(div().max_w(relative(0.5)).truncate().text_color(if c.ok { muted } else { tone }).child(got))
                 }).chain(outcome.extracted.iter().map(|x| {
@@ -699,7 +699,20 @@ impl Roundtrip {
             },
             BodyView::Table => DataTable::new(&self.grid).bordered(false).accessibility_label(t("表格")).into_any_element(),
             _ if let Some(lines) = &self.lines => lines.view(self.code_font(cx), t("响应体"), cx).into_any_element(),
-            _ => Editor::new(&self.response).font(self.code_font(cx)).appearance(false).readonly(true).h_full().aria_label(t("响应体")).into_any_element(),
+            _ => {
+                let view = cx.entity();
+                let editor = Editor::new(&self.response).font(self.code_font(cx)).appearance(false).readonly(true).h_full().aria_label(t("响应体"));
+                editor
+                    .context_menu(move |menu, _, cx| {
+                        let this = view.read(cx);
+                        let menu = match this.value_here(cx) {
+                            Some((path, _)) => menu.menu(tf("用 {} 添加断言", &[&path]), Box::new(AssertHere)).menu(tf("把 {} 提取成变量", &[&path]), Box::new(ExtractHere)).separator(),
+                            None => menu,
+                        };
+                        default_context_menu(menu, this.response.read(cx).context_menu_capabilities())
+                    })
+                    .into_any_element()
+            }
         };
         v_flex()
             .size_full()
@@ -728,6 +741,42 @@ impl Roundtrip {
                     }))),
             )
             .child(div().flex_1().min_h_0().pt_1().child(content))
+    }
+
+    /// 响应体里右键点到的那个 JSON 值：路径和内容，对象和数组没有内容。
+    fn value_here(&self, cx: &App) -> Option<(String, Option<String>)> {
+        // 按路径筛选以后看到的不是完整的内容，位置对不上
+        if !self.path.is_empty() || self.lines.is_some() || !matches!(self.view, BodyView::Pretty | BodyView::Raw) {
+            return None;
+        }
+        let response = &self.done()?.response;
+        let state = self.response.read(cx);
+        let json: Value = serde_json::from_slice(&response.body).ok()?;
+        let path = model::path_at(&state.value(), state.context_menu_offset().unwrap_or_else(|| state.cursor()))?;
+        let value = model::lookup(&json, &path)?;
+        let shown = (!value.is_object() && !value.is_array()).then(|| plain(value));
+        Some((path, shown))
+    }
+
+    /// 用右键点到的值加一条断言：单个的值要相等，对象和数组只要存在。
+    pub fn assert_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, value)) = self.value_here(cx) else { return };
+        let op = if value.is_some() { Op::Eq } else { Op::Exists };
+        let row = self.assert_row(&Assert { source, op, expect: value.unwrap_or_default() }, window, cx);
+        self.asserts.push(row);
+        self.req_tab = ReqTab::Asserts;
+        self.touch(cx);
+    }
+
+    /// 把右键点到的值提取成变量，变量名先用字段名。
+    pub fn extract_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, _)) = self.value_here(cx) else { return };
+        let name = source.rsplit('.').next().and_then(|part| part.split('[').next()).filter(|name| *name != "$" && model::is_name(name)).unwrap_or("value").to_string();
+        let row = self.extract_row(&Extract { name, source }, window, cx);
+        row.name.update(cx, |s, cx| s.focus(window, cx));
+        self.extracts.push(row);
+        self.req_tab = ReqTab::Extracts;
+        self.touch(cx);
     }
 
     fn save_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {

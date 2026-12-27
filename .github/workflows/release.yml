@@ -44,11 +44,16 @@ jobs:
           rustup default stable
           rustc --version
 
-      - name: 核对版本号
+      - name: 核对版本号和更新密钥
+        env:
+          HAS_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::标签 $GITHUB_REF_NAME 和 Cargo.toml 里的 $version 不一致"; exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && ( "$HAS_UPDATE_KEY" != true || ! -s assets/update-key.pem ) ]]; then
+            echo "::error::发布版缺少更新签名密钥，先运行 scripts/create-update-key.sh"; exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           mkdir -p dist
@@ -153,6 +158,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: "Roundtrip-*"
@@ -161,6 +167,7 @@ jobs:
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           cat > notes.md <<'EOF'
           - Windows：下载 `setup.exe`，按提示安装，不需要管理员权限。
@@ -169,6 +176,12 @@ jobs:
           安装包没有购买代码签名证书，系统第一次打开时会提示来源未知。
           EOF
           cd dist && sha256sum * > SHA256SUMS.txt
+          # 应用内更新只认这个签名；用应用里的公钥验一遍，对不上就不发布
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          openssl dgst -sha256 -sign "$key" -out SHA256SUMS.txt.sig SHA256SUMS.txt
+          openssl dgst -sha256 -verify ../assets/update-key.pem -signature SHA256SUMS.txt.sig SHA256SUMS.txt
           # 在网页上建 Release 时标签和 Release 同时出现，这时只补上安装包
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --clobber

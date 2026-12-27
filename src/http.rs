@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -83,7 +83,7 @@ impl std::ops::Deref for Body {
 }
 
 impl Body {
-    fn pieces(&self) -> Vec<Piece> {
+    pub fn pieces(&self) -> Vec<Piece> {
         let (boundary, parts) = match self {
             Self::Text(text) => return vec![Piece::Text(text.clone())],
             Self::File(path) => return vec![Piece::File(path.clone())],
@@ -369,6 +369,8 @@ fn through_socks(socket: &mut TcpStream, proxy: &Proxy, target: &Target) -> Resu
 pub struct Stop {
     flag: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
+    /// 已经收到多少正文，下载时显示进度用。
+    pub received: AtomicU64,
 }
 
 impl Stop {
@@ -383,7 +385,7 @@ impl Stop {
         self.socket.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), String> {
         if self.flag.load(Ordering::Relaxed) { Err("已取消".into()) } else { Ok(()) }
     }
 
@@ -728,7 +730,10 @@ fn attempt(request: &Request, target: &Target, net: &Net, stop: &Stop, reuse: bo
             return Err("分块长度无效".into());
         }
         match stream.read(&mut chunk) {
-            Ok(n) if n > 0 => payload.raw.extend_from_slice(&chunk[..n]),
+            Ok(n) if n > 0 => {
+                stop.received.fetch_add(n as u64, Ordering::Relaxed);
+                payload.raw.extend_from_slice(&chunk[..n]);
+            }
             Ok(_) if payload.until_close() => break,
             Err(e) if e.kind() == ErrorKind::UnexpectedEof && payload.until_close() => break,
             Ok(_) => return Err("连接提前断开，响应不完整".into()),
@@ -951,6 +956,17 @@ fn keep(mut emit: impl FnMut(Event) -> bool + Send + 'static, run: impl FnOnce(&
 pub fn live(request: Request, net: impl Into<Net>, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
     let net = net.into();
     keep(emit, move |stop, inbox, emit| run_ws(&request, &net, stop, inbox, emit))
+}
+
+/// 连接之前先准备好 Authorization，比如去换一个新的令牌；这一步也在后台线程里做。
+pub fn live_with(mut request: Request, net: Net, ready: impl FnOnce(&Net) -> Result<String, String> + Send + 'static, emit: impl FnMut(Event) -> bool + Send + 'static) -> Live {
+    keep(emit, move |stop, inbox, emit| {
+        request.headers.push(("Authorization".into(), ready(&net)?));
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        run_ws(&request, &net, stop, inbox, emit)
+    })
 }
 
 /// 接着读一个已经打开的事件流。

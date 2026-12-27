@@ -3,8 +3,8 @@
 use crate::{
     app::Roundtrip,
     funcs,
-    i18n::{t, tf},
-    model::{Protocol, Vars, is_name, is_secret},
+    i18n::{t, tf, tr},
+    model::{self, Protocol, Vars, is_ref, is_secret},
 };
 use gpui_kit::{
     component::{
@@ -28,7 +28,7 @@ fn refs(text: &str) -> Vec<(Range<usize>, &str)> {
     while let Some(start) = text[from..].find("{{").map(|i| i + from) {
         let Some(end) = text[start..].find("}}").map(|i| i + start + 2) else { break };
         let name = text[start + 2..end - 2].trim();
-        if is_name(name) {
+        if is_ref(name) {
             out.push((start..end, name));
         }
         from = end;
@@ -36,11 +36,11 @@ fn refs(text: &str) -> Vec<(Range<usize>, &str)> {
     out
 }
 
-/// 单行输入框里的每一处引用显示成一个标签；光标正停在中间的先不算，还在改。
+/// 单行输入框里的每一处引用显示成一个标签；光标正停在中间的先不算，还在改。带参数的函数不做成标签，做了就改不了参数。
 pub fn tokens(text: &str, cursor: usize) -> InputContent {
     let mut content = InputContent::new(text);
     for (range, name) in refs(text) {
-        if range.start < cursor && cursor < range.end {
+        if name.contains('(') || (range.start < cursor && cursor < range.end) {
             continue;
         }
         let token = InlineToken::new(name.to_string(), text[range.clone()].to_string()).with_label(name.to_string());
@@ -73,7 +73,7 @@ pub fn decorations(text: &str, vars: &Vars, cx: &App) -> Vec<TextDecoration> {
 
 /// 现在没有值的用红色。
 fn tone(name: &str, vars: &Vars, cx: &App) -> Hsla {
-    let known = vars.get(name).map_or_else(|| funcs::exists(name), |value| !value.is_empty());
+    let known = vars.get(name).map_or_else(|| model::problem(&format!("{{{{{name}}}}}"), vars).is_none(), |value| !value.is_empty());
     if known { cx.theme().magenta } else { cx.theme().red }
 }
 
@@ -82,8 +82,20 @@ fn preview(name: &str, vars: &Vars) -> String {
     match vars.get(name) {
         Some(value) if !value.is_empty() => shown(name, value),
         None if funcs::exists(name) => {
-            let about = funcs::LIST.iter().find(|(known, _)| *known == name).map(|(_, about)| t(*about)).unwrap_or_default();
-            tf("{}，例如 {}", &[&about, &funcs::call(name).unwrap_or_default()])
+            let about = funcs::LIST.iter().find(|(known, ..)| *known == name).map(|(_, about, _)| t(*about)).unwrap_or_default();
+            match funcs::call(name) {
+                Some(example) if !example.is_empty() => tf("{}，例如 {}", &[&about, &example]),
+                _ => about.to_string(),
+            }
+        }
+        None if name.contains('(') => {
+            let (text, used) = (format!("{{{{{name}}}}}"), model::names(name));
+            match model::problem(&text, vars) {
+                Some(problem) => tr(&problem),
+                None if used.contains(&"request.body") => t("发送时再算").to_string(),
+                None if used.iter().any(|name| is_secret(name)) => shown("secret", "_"),
+                None => shown("", &model::expand(&text, vars)),
+            }
         }
         _ => tf("变量 {} 在当前环境里没有值", &[name]),
     }
@@ -125,6 +137,8 @@ struct Spot {
     braces: bool,
     /// 在这一行的双引号里面。
     quoted: bool,
+    /// 在函数的括号里面，写名字就行，不用再加大括号。
+    inside: bool,
 }
 
 fn spot(text: &str, at: usize) -> Option<Spot> {
@@ -142,7 +156,8 @@ fn spot(text: &str, at: usize) -> Option<Spot> {
     let rest = after.trim_start_matches(part).trim_start_matches(' ');
     let end = if braces && rest.starts_with("}}") { text.len() - rest.len() + 2 } else { at };
     let quoted = before.rsplit('\n').next().unwrap_or_default().matches('"').count() % 2 == 1;
-    Some(Spot { range: start..end, word: word.into(), braces, quoted })
+    let inside = before.rfind("{{").is_some_and(|at| !before[at..].contains("}}") && before[at..].contains('('));
+    Some(Spot { range: start..end, word: word.into(), braces, quoted, inside })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -166,9 +181,13 @@ struct Hint {
 
 /// 开头对得上的变量和函数。当前环境里没有值的变量不列。
 fn offer(spot: &Spot, vars: &Vars) -> Vec<Hint> {
-    let hint = |kind, name: &str, detail| Hint { kind, name: name.into(), detail, text: format!("{{{{{name}}}}}"), range: spot.range.clone(), typed: spot.word.chars().count() };
-    let vars = vars.iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| hint(Kind::Variable, name, shown(name, value)));
-    let calls = funcs::LIST.iter().map(|(name, about)| hint(Kind::Function, name, t(*about).to_string()));
+    let hint = |kind, name: &str, args: &str, detail| {
+        let text = if args.is_empty() { name.to_string() } else { format!("{name}({args})") };
+        let text = if spot.inside { text } else { format!("{{{{{text}}}}}") };
+        Hint { kind, name: name.into(), detail, text, range: spot.range.clone(), typed: spot.word.chars().count() }
+    };
+    let vars = vars.iter().filter(|(_, value)| !value.is_empty()).map(|(name, value)| hint(Kind::Variable, name, "", shown(name, value)));
+    let calls = funcs::LIST.iter().map(|(name, about, args)| hint(Kind::Function, name, args, t(*about).to_string()));
     vars.chain(calls).filter(|h| begins(&h.name, &spot.word)).collect()
 }
 
@@ -423,10 +442,19 @@ impl ListDelegate for Picks {
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let Some(hint) = self.selected.and_then(|ix| self.list.get(ix.row)) else { return };
-        let (range, text) = (hint.range.clone(), hint.text.clone());
+        let (range, mut text) = (hint.range.clone(), hint.text.clone());
+        // 函数的参数留空，光标停在括号里接着写
+        let caret = text.find('(').filter(|_| hint.kind == Kind::Function).map(|open| {
+            let close = text.rfind(')').unwrap_or(text.len());
+            text.replace_range(open + 1..close, "");
+            range.start + open + 1
+        });
         self.input.update(cx, |s, cx| {
             s.set_selections(vec![(range, false)], cx);
             s.replace(text, window, cx);
+            if let Some(at) = caret {
+                s.set_selections(vec![(at..at, false)], cx);
+            }
         });
     }
 }

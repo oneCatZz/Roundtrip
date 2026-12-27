@@ -70,6 +70,7 @@ impl Proxy {
     }
 }
 
+#[derive(Clone)]
 pub enum Route {
     Direct,
     /// 每次发送时读系统设置，系统里改了马上生效。
