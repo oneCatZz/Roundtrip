@@ -35,3 +35,42 @@ Name: "{autodesktop}\Roundtrip"; Filename: "{app}\Roundtrip.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\Roundtrip.exe"; Description: "{cm:LaunchProgram,Roundtrip}"; Flags: nowait postinstall skipifsilent
+
+; 应用内更新时带两个参数静默运行，见 src/update.rs：
+;   /WAITPID=进程号   先等旧版退出，它退出前还要保存文件
+;   /RELAUNCH=程序    结束时重新打开；没装成也打开，这时还是旧版
+[Code]
+// 句柄只有低 32 位有效，用 Longword 新旧版本的 Inno Setup 都能编译
+function OpenProcess(Access: Longword; Inherit: Integer; Id: Longword): Longword;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: Longword; Milliseconds: Longword): Longword;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: Longword): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function InitializeSetup: Boolean;
+var
+  Id, Handle: Longword;
+begin
+  Result := True;
+  Id := StrToIntDef(ExpandConstant('{param:WAITPID|0}'), 0);
+  if Id = 0 then
+    Exit;
+  // $100000 是 SYNCHRONIZE；打不开说明已经退出了
+  Handle := OpenProcess($100000, 0, Id);
+  if Handle <> 0 then
+  begin
+    Result := WaitForSingleObject(Handle, 60000) = 0;
+    CloseHandle(Handle);
+  end;
+end;
+
+procedure DeinitializeSetup;
+var
+  App: String;
+  Code: Integer;
+begin
+  App := ExpandConstant('{param:RELAUNCH|}');
+  if App <> '' then
+    Exec(App, '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;

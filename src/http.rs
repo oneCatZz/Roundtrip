@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime},
@@ -369,6 +369,8 @@ fn through_socks(socket: &mut TcpStream, proxy: &Proxy, target: &Target) -> Resu
 pub struct Stop {
     flag: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
+    /// 已经收到多少正文，下载时显示进度用。
+    pub received: AtomicU64,
 }
 
 impl Stop {
@@ -728,7 +730,10 @@ fn attempt(request: &Request, target: &Target, net: &Net, stop: &Stop, reuse: bo
             return Err("分块长度无效".into());
         }
         match stream.read(&mut chunk) {
-            Ok(n) if n > 0 => payload.raw.extend_from_slice(&chunk[..n]),
+            Ok(n) if n > 0 => {
+                stop.received.fetch_add(n as u64, Ordering::Relaxed);
+                payload.raw.extend_from_slice(&chunk[..n]);
+            }
             Ok(_) if payload.until_close() => break,
             Err(e) if e.kind() == ErrorKind::UnexpectedEof && payload.until_close() => break,
             Ok(_) => return Err("连接提前断开，响应不完整".into()),

@@ -250,12 +250,20 @@ impl Roundtrip {
             .child(v_flex().mt_2().pt_2().border_t_1().border_color(cx.theme().border).children(self.update_row(cx)).child(self.project_switch(cx)).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
     }
 
-    /// 有新版本时才出现，点一下就去下载。
+    /// 有新版本时才出现，点一下就下载；下载好了再点一下就重启安装。
     fn update_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let Update::Found(release) = &self.update else { return None };
-        let (label, url, accent) = (SharedString::from(tf("有新版本 {}", &[&release.version])), release.package.clone(), theme::accent(cx.theme()));
+        type Act = fn(&mut Roundtrip, &mut Window, &mut Context<Roundtrip>);
+        let (label, act): (SharedString, Act) = match &self.update {
+            Update::Found(release) => (tf("有新版本 {}", &[&release.version]).into(), Self::get_update),
+            Update::Downloading(release, stop) => (tf("正在下载 {}", &[&release.progress(stop)]).into(), Self::show_update),
+            Update::Ready(..) => (t("重启并安装"), Self::install_update),
+            Update::Installing => (t("正在安装"), Self::show_update),
+            Update::Stuck(..) => (t("更新失败，点击查看"), Self::show_update),
+            _ => return None,
+        };
+        let accent = theme::accent(cx.theme());
         let row = h_flex().id("nav-update").role(Role::Button).aria_label(label.clone()).h(px(30.)).px_2().gap_2().rounded(cx.theme().radius).cursor_pointer().hover(|e| e.bg(cx.theme().accent));
-        Some(row.text_color(accent).child(Icon::new(Glyph::Download).size_4()).child(label).on_click(move |_, _, cx| cx.open_url(&url)))
+        Some(row.text_color(accent).child(Icon::new(Glyph::Download).size_4()).child(label).on_click(cx.listener(move |this, _, window, cx| act(this, window, cx))))
     }
 
     fn history_list(&self, cx: &mut Context<Self>) -> impl IntoElement {

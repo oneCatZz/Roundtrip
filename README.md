@@ -8,7 +8,7 @@
 
 Mac 版用固定的自签名证书签名，升级到新版本后，钥匙串里存的密钥仍然可以直接读取，不会再弹窗询问。
 
-启动时会向 GitHub 查询有没有新版本，有的话在侧边栏底部提示，点一下在浏览器里下载，再手动安装。只查询版本号，不上传数据；可以在设置的“版本”里关掉，或者手动检查。
+启动时会向 GitHub 查询有没有新版本，有的话在侧边栏底部提示，点一下就下载，核对签名后再点一下重启安装。应用所在的文件夹不能写，或者直接从 `.dmg` 里运行时，改用浏览器下载。不上传数据；可以在设置的“版本”里关掉自动检查，或者手动检查。0.3.0 和更早的版本要手动下载安装一次，之后才能在应用里更新。
 
 维护者：证书以 `.p12` 的 base64 存放在仓库 Secrets `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD` 中，打包时由 `scripts/import-signing-certificate.sh` 导入临时钥匙串；没有这两个 Secret 时回退为 ad-hoc 签名，推送标签发布时则直接报错。
 
@@ -80,7 +80,7 @@ Mac 上可以直接编译、签名并安装到 `/Applications`，然后重新打
 | `model.rs` `store.rs` `secrets.rs` | 接口模型、文件读写、钥匙串 |
 | `funcs.rs` `oauth.rs` | 内置函数、OAuth 2.0 |
 | `import.rs` `foreign.rs` `codegen.rs` `report.rs` | 导入和导出、生成代码、测试结果 |
-| `update.rs` | 检查更新 |
+| `update.rs` | 检查、下载和安装更新 |
 | `theme.rs` `i18n.rs` `en.txt` | 配色字体、界面语言 |
 | `demo.rs` | 测试用的本机服务，不进正式程序 |
 
@@ -89,3 +89,5 @@ Mac 上可以直接编译、签名并安装到 `/Applications`，然后重新打
 ## 发布新版本
 
 改 `Cargo.toml` 里的 `version`，提交后推送同名标签（例如 `v0.2.0`），GitHub Actions 会打包并发布到 Releases。
+
+第一次发布前运行一次 `scripts/create-update-key.sh`：它生成应用内更新用的签名密钥，把私钥存进仓库 Secrets `UPDATE_SIGNING_KEY`，公钥写进 `assets/update-key.pem`，公钥要提交。私钥要另外备份，丢了以后，已经装好的版本就不能在应用里更新了。
