@@ -5,7 +5,7 @@ use crate::{
     cookies,
     i18n::{t, tf, tr},
     model::{Vars, is_secret},
-    shell::{badge, elapsed, page_head, picker, segments, toast},
+    shell::{badge, elapsed, env_color, page_head, picker, segments, toast},
     store::Env,
 };
 use gpui_kit::{
@@ -16,6 +16,7 @@ use gpui_kit::{
         dialog::DialogButtonProps,
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        tooltip::Tooltip,
         *,
     },
     prelude::FluentBuilder as _,
@@ -235,11 +236,23 @@ impl Roundtrip {
         let rows: Vec<_> = rows.collect();
         let adding = h_flex().pl(px(16.)).py_2().flex_shrink_0().child(Button::new("add-var").ghost().small().icon(IconName::Plus).label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
         let safety = self.safety();
+        let colors = h_flex().gap_1().mr_2().children(["默认", "绿色", "蓝色", "橙色", "红色"].into_iter().enumerate().map(|(ix, name)| {
+            let selected = ix == safety.color;
+            let fill = env_color(ix, cx).unwrap_or(cx.theme().muted);
+            let ink = crate::theme::legible(cx.theme().foreground, fill, fill.l < 0.5);
+            let ring = if selected { cx.theme().foreground } else { gpui_kit::transparent_black() };
+            h_flex().id(("env-color", ix)).role(Role::Button).aria_label(t(name))
+                .size(px(26.)).justify_center().rounded_full().border_1().border_color(ring)
+                .cursor_pointer().hover(|e| e.border_color(cx.theme().muted_foreground))
+                .tooltip(move |window, cx| Tooltip::new(t(name)).build(window, cx))
+                .child(h_flex().size(px(18.)).justify_center().rounded_full().bg(fill)
+                    .when(ix == 0, |e| e.border_1().border_color(cx.theme().border))
+                    .when(selected, |e| e.text_color(ink).text_size(px(12.)).child("✓")))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_safety(Some(ix), None, cx)))
+        }));
         let protection = h_flex().px_6().pb_3().gap_2().flex_shrink_0()
             .child(t("环境颜色"))
-            .child(picker("env-color", None, None, ["默认", "绿色", "蓝色", "橙色", "红色"].map(t).to_vec(), safety.color, cx, |this, color, _, cx| {
-                this.set_safety(Some(color), None, cx);
-            }))
+            .child(colors)
             .child(t("请求保护"))
             .child(segments("safety", safety.mode, [t("普通"), t("写入需确认"), t("只读")], cx).small().on_click(cx.listener(|this, mode: &usize, _, cx| {
                 this.set_safety(None, Some(*mode), cx);

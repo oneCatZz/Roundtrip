@@ -144,13 +144,7 @@ impl Roundtrip {
             )
         });
         let safety = self.safety();
-        let tint = match safety.color {
-            1 => Some(cx.theme().green),
-            2 => Some(rgb(0x438bea).into()),
-            3 => Some(rgb(0xef9135).into()),
-            4 => Some(cx.theme().red),
-            _ => None,
-        };
+        let tint = env_color(safety.color, cx);
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
         // 标签放不下、会滚出去时，用“第几个 / 总数”提示，点开能看到全部。
         // 放不放得下看上一帧的排版，变了就再画一次
@@ -855,6 +849,16 @@ fn route(state: Route, cx: &App) -> Div {
 /// 空白页：可以带一张往返的小图。
 pub fn scene(state: Option<Route>, title: SharedString, hint: impl Into<SharedString>, cx: &App) -> Div {
     v_flex().size_full().items_center().justify_center().gap_1().px_6().children(state.map(|state| route(state, cx))).child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().max_w(px(420.)).text_color(cx.theme().muted_foreground).text_center().child(hint.into()))
+}
+
+pub fn env_color(color: usize, cx: &App) -> Option<Hsla> {
+    match color {
+        1 => Some(cx.theme().green),
+        2 => Some(rgb(0x438bea).into()),
+        3 => Some(rgb(0xef9135).into()),
+        4 => Some(cx.theme().red),
+        _ => None,
+    }
 }
 
 pub fn badge_color(badge: &str, cx: &App) -> Hsla {
