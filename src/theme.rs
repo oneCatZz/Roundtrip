@@ -49,6 +49,11 @@ pub fn names(dark: bool) -> impl Iterator<Item = &'static str> {
     presets().iter().filter(move |p| p.config.mode.is_dark() == dark).map(|p| -> &'static str { &p.config.name }).chain([CUSTOM])
 }
 
+pub fn code_names(dark: bool) -> impl Iterator<Item = &'static str> {
+    presets().iter().filter(move |p| p.config.mode.is_dark() == dark && p.config.highlight.is_some())
+        .map(|p| -> &'static str { &p.config.name })
+}
+
 /// 认不出的配色名换成默认的，比如以前版本的内置配色。
 pub fn normalize(settings: &mut Settings) {
     let fresh = Settings::default();
@@ -57,6 +62,11 @@ pub fn normalize(settings: &mut Settings) {
     }
     if !names(true).any(|name| name == settings.dark) {
         settings.dark = fresh.dark;
+    }
+    for (ix, name) in settings.code_themes.iter_mut().enumerate() {
+        if !name.is_empty() && !code_names(ix == 1).any(|item| item == name.as_str()) {
+            name.clear();
+        }
     }
 }
 
@@ -207,6 +217,11 @@ pub fn font(prefs: &FontPrefs, code: bool, ligatures: bool, installed: &[String]
 pub fn apply(settings: &Settings, installed: &[String], cx: &mut App) {
     let build = |name: &str, dark: bool| {
         let mut config = preset(name, dark).map_or_else(|| parse(custom(settings, dark)), |p| p.config.clone());
+        // 只替换语法颜色，编辑区背景、选区和行号仍跟随界面。
+        let code = &settings.code_themes[dark as usize];
+        if let Some(style) = preset(code, dark).and_then(|p| p.config.highlight.as_ref()) {
+            config.highlight.get_or_insert_with(Default::default).syntax = style.syntax.clone();
+        }
         // 组件默认用 0.875rem，换算后正好是设置的字号
         (config.font_size, config.mono_font_size) = (Some(settings.ui.size / 0.875), Some(settings.code.size));
         config.font_family = Some(font(&settings.ui, false, true, installed).family);

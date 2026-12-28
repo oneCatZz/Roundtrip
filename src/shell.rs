@@ -783,6 +783,7 @@ pub fn picker(id: impl Into<ElementId>, tip: Option<(Glyph, SharedString)>, tint
     let view = cx.entity();
     let pick = Rc::new(pick);
     Button::new(id).ghost().small().label(items.get(current).cloned().unwrap_or_default()).dropdown_caret(true).when_some(tip, |b, (icon, tip)| b.icon(icon).tooltip(tip)).when_some(tint, |b, tint| b.text_color(tint)).dropdown_menu(move |menu, _, _| {
+        let menu = if items.len() > 10 { menu.scrollable(true).max_h(px(320.)) } else { menu };
         items.iter().enumerate().fold(menu, |menu, (ix, label)| {
             let (view, pick) = (view.clone(), pick.clone());
             menu.item(PopupMenuItem::new(label.clone()).checked(ix == current).on_click(move |_, window, cx| view.update(cx, |this, cx| pick(this, ix, window, cx))))

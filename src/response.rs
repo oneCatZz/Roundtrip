@@ -987,7 +987,7 @@ impl Roundtrip {
                     Some(value) if !message.raw => serde_json::to_string_pretty(value).unwrap_or_default(),
                     _ => text.clone(),
                 };
-                let styles = if value.is_some() { json_colors(&body, cx) } else { vec![] };
+                let styles = if value.is_some() { json_colors(&body, theme) } else { vec![] };
                 let view = div().px_2().font(font).text_size(px(self.settings.code.size)).child(StyledText::new(body).with_highlights(styles));
                 (value.is_some(), view.into_any_element())
             }
@@ -1043,13 +1043,13 @@ impl Roundtrip {
     }
 }
 
-/// 给短小的 JSON 上色，展开消息时用。
-pub fn json_colors(text: &str, cx: &App) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
-    let theme = cx.theme();
+/// 消息和设置预览使用与 JSON 编辑器相同的语法颜色。
+pub fn json_colors(text: &str, theme: &gpui_kit::component::theme::Theme) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let syntax = &theme.highlight_theme.style.syntax;
     let bytes = text.as_bytes();
     let mut out = vec![];
     let mut i = 0;
-    let style = |color| HighlightStyle { color: Some(color), ..Default::default() };
+    let style = |name| syntax.style(name).unwrap_or_default();
     while i < bytes.len() {
         let start = i;
         match bytes[i] {
@@ -1060,19 +1060,23 @@ pub fn json_colors(text: &str, cx: &App) -> Vec<(std::ops::Range<usize>, Highlig
                 }
                 i = (i + 1).min(bytes.len());
                 let key = text[i..].trim_start().starts_with(':');
-                out.push((start..i, style(if key { theme.link } else { theme.green })));
+                out.push((start..i, style(if key { "property" } else { "string" })));
             }
             b'-' | b'0'..=b'9' => {
                 while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
                     i += 1;
                 }
-                out.push((start..i, style(theme.yellow)));
+                out.push((start..i, style("number")));
             }
             b'a'..=b'z' => {
                 while i < bytes.len() && bytes[i].is_ascii_lowercase() {
                     i += 1;
                 }
-                out.push((start..i, style(theme.magenta)));
+                out.push((start..i, style(if &text[start..i] == "null" { "constant.builtin" } else { "boolean" })));
+            }
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => {
+                i += 1;
+                out.push((start..i, style("punctuation")));
             }
             _ => i += 1,
         }

@@ -6,7 +6,7 @@ use crate::{
     response::json_colors,
     net::{self, Proxy},
     secrets::Secrets,
-    shell::{page_head, segments, toast},
+    shell::{page_head, picker, segments, toast},
     store::{FontPrefs, Lang, Mode, PROXY_KEY, ProxyMode, Settings},
     theme,
 };
@@ -228,9 +228,27 @@ impl Roundtrip {
         .detach();
     }
 
-    /// 重新套用配色和字体，并保存。
-    fn restyle(&mut self, cx: &mut Context<Self>) {
+    /// 重新套用配色和字体，系统明暗变化时也需要刷新。
+    pub fn apply_appearance(&self, cx: &mut Context<Self>) {
         theme::apply(&self.settings, &self.fonts, cx);
+        // 让已有的编辑器重新计算高亮，不重置文本、选区或滚动位置。
+        for editor in [
+            &self.response, &self.body, &self.variables, &self.note, &self.source,
+            &self.before, &self.after, &self.group_form.before, &self.group_form.after,
+        ] {
+            editor.update(cx, |state, cx| state.refresh(cx));
+        }
+        for message in self.streams.values().flat_map(|stream| &stream.messages) {
+            for view in message.big.iter().flatten() {
+                if let crate::response::Big::Editor(editor) = view {
+                    editor.update(cx, |state, cx| state.refresh(cx));
+                }
+            }
+        }
+    }
+
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        self.apply_appearance(cx);
         self.touch(cx);
     }
 
@@ -274,7 +292,7 @@ impl Roundtrip {
     fn reset_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fresh = Settings::default();
         let old = std::mem::take(&mut self.settings);
-        self.settings = Settings { light: fresh.light, dark: fresh.dark, mode: fresh.mode, custom: fresh.custom, ui: fresh.ui, code: fresh.code, ligatures: fresh.ligatures, ..old };
+        self.settings = Settings { light: fresh.light, dark: fresh.dark, code_themes: fresh.code_themes, mode: fresh.mode, custom: fresh.custom, ui: fresh.ui, code: fresh.code, ligatures: fresh.ligatures, ..old };
         self.prefs = Prefs::new(&self.settings, &self.fonts, window, cx);
         self.restyle(cx);
     }
@@ -297,6 +315,9 @@ impl Roundtrip {
         let custom = s.light == theme::CUSTOM || s.dark == theme::CUSTOM;
         let (light, dark) = (self.swatches(false, cx).into_any_element(), self.swatches(true, cx).into_any_element());
         let (ui, code) = (self.font_editor(0, cx).into_any_element(), self.font_editor(1, cx).into_any_element());
+        let code_themes = v_flex().gap_2()
+            .child(self.code_theme_picker(false, cx))
+            .child(self.code_theme_picker(true, cx));
         let (proxy, certificates) = (self.proxy_editor(cx).into_any_element(), self.certificate_editor(cx).into_any_element());
         let sections = v_flex()
             .px_6()
@@ -327,6 +348,7 @@ impl Roundtrip {
                 ))
             })
             .child(section(t("界面字体"), ui, cx))
+            .child(section(t("代码主题"), code_themes, cx))
             .child(section(t("代码字体"), code, cx))
             .child(section(t("代理"), proxy, cx))
             .child(section(
@@ -358,6 +380,28 @@ impl Roundtrip {
             .size_full()
             .child(page_head(t("设置"), t("改动立即生效"), cx).max_w(px(900.)).child(Button::new("reset").outline().label(t("恢复默认外观")).on_click(cx.listener(|this, _, window, cx| this.reset_prefs(window, cx)))))
             .child(div().id("settings").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.prefs.scroll).child(sections))
+    }
+
+    fn code_theme_picker(&self, dark: bool, cx: &mut Context<Self>) -> Div {
+        let ix = dark as usize;
+        let names: Vec<_> = std::iter::once("").chain(theme::code_names(dark)).collect();
+        let current = names.iter().position(|name| *name == self.settings.code_themes[ix]).unwrap_or(0);
+        let labels = names.iter().map(|name| if name.is_empty() { t("跟随应用主题") } else { SharedString::from(*name) }).collect();
+        let menu = picker(("code-theme", ix), None, None, labels, current, cx, move |this, at, _, cx| {
+            this.settings.code_themes[ix] = names[at].into();
+            this.restyle(cx);
+        }).into_any_element();
+        let theme = cx.theme();
+        let config = if dark { &theme.dark_theme } else { &theme.light_theme };
+        let mut preview = gpui_kit::component::theme::Theme::default();
+        preview.apply_config(config);
+        let text = r#"{ "id": 42, "name": "Roundtrip", "ok": true, "error": null }"#;
+        h_flex().gap_2().flex_wrap()
+            .child(div().text_color(theme.muted_foreground).child(if dark { t("深色") } else { t("浅色") }))
+            .child(div().w(px(180.)).child(menu))
+            .child(div().px_3().py_2().rounded(theme.radius).border_1().border_color(theme.border)
+                .bg(preview.background).text_color(preview.foreground).font(self.code_font(cx)).text_size(px(self.settings.code.size))
+                .child(StyledText::new(text).with_highlights(json_colors(text, &preview))))
     }
 
     fn swatches(&self, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -424,7 +468,7 @@ impl Roundtrip {
             sample.child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("一次往返 Roundtrip")).child("拿铁 ¥28，冷萃 ¥32。The quick brown fox, 0123456789")
         } else {
             let text = "{ \"name\": \"拿铁\", \"price\": 28, \"ok\": true }";
-            sample.font(self.code_font(cx)).text_size(px(prefs.size)).child(StyledText::new(text).with_highlights(json_colors(text, cx))).child("0O 1lI  =>  !=  >=  ->")
+            sample.font(self.code_font(cx)).text_size(px(prefs.size)).child(StyledText::new(text).with_highlights(json_colors(text, cx.theme()))).child("0O 1lI  =>  !=  >=  ->")
         };
         v_flex()
             .gap_3()

@@ -232,6 +232,8 @@
 明暗会自动调整，保证文字看得清。=Lightness adjusts itself so text stays readable.
 界面字体=Interface font
 代码字体=Code font
+代码主题=Code theme
+跟随应用主题=Follow app theme
 主字体=Primary
 回退字体=Fallbacks
 系统默认=System default

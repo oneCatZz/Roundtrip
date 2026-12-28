@@ -129,6 +129,8 @@ pub struct Settings {
     pub mode: Mode,
     pub light: String,
     pub dark: String,
+    /// 浅色、深色模式各自的代码配色，空字符串表示跟随界面。
+    pub code_themes: [String; 2],
     pub custom: Custom,
     pub ui: FontPrefs,
     pub code: FontPrefs,
@@ -159,6 +161,7 @@ impl Default for Settings {
             mode: Mode::System,
             light: "Default Light".into(),
             dark: "Default Dark".into(),
+            code_themes: Default::default(),
             custom: Custom::default(),
             ui: FontPrefs { fallbacks: list(&["PingFang SC", "Microsoft YaHei UI", "Noto Sans SC"]), ..Default::default() },
             code: FontPrefs { fallbacks: list(&["Menlo", "Consolas", "Noto Sans SC"]), ..Default::default() },

@@ -15,7 +15,6 @@ use crate::{
     settings::Prefs,
     shell::{toast, toast_with},
     store::{self, Env, ProxyMode, Settings, Workspace},
-    theme,
 };
 use futures_util::StreamExt as _;
 use gpui_kit::{
@@ -472,7 +471,7 @@ impl Roundtrip {
             cx.subscribe(&body, edited),
             cx.subscribe(&variables, edited),
             cx.observe_window_appearance(window, |this, _, cx| {
-                theme::apply(&this.settings, &this.fonts, cx);
+                this.apply_appearance(cx);
                 cx.notify();
             }),
             cx.observe_window_bounds(window, |this, window, cx| this.keep_frame(window, cx)),
