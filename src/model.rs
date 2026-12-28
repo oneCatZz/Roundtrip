@@ -333,6 +333,8 @@ pub struct Endpoint {
     pub timeout: Option<u64>,
     /// 写给人看的说明，不会发送。
     pub note: String,
+    pub before: String,
+    pub after: String,
 }
 
 /// 这些方法一般不带请求体。
@@ -911,6 +913,10 @@ struct File {
     timeout: Option<u64>,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
 }
 
 /// 分组文件夹里的公共设置。
@@ -1027,6 +1033,11 @@ pub fn to_toml(e: &Endpoint) -> String {
     if let Some(seconds) = e.timeout {
         out += &format!("timeout = {seconds}\n");
     }
+    for (key, text) in [("before", &e.before), ("after", &e.after)] {
+        if !text.is_empty() {
+            out += &format!("{key} = {}\n", block(text));
+        }
+    }
     if !e.note.is_empty() {
         out += &format!("note = {}\n", block(&e.note));
     }
@@ -1108,6 +1119,8 @@ pub fn from_toml(folder: &str, text: &str, keychain: impl FnOnce() -> Option<Str
         stay: !file.follow,
         timeout: file.timeout,
         note: file.note,
+        before: file.before,
+        after: file.after,
     };
     if file.body.kind.is_none() {
         endpoint.infer_body();

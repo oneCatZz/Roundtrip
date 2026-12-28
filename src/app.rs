@@ -1,6 +1,7 @@
 //! 应用状态和操作；界面分在 shell、request、response、pages、settings 几个文件里。
 
 use crate::{
+    automation::{self, Effects, Refresh},
     cookies::{self, Jar},
     funcs,
     history::{self, History, Visit},
@@ -158,6 +159,10 @@ impl AuthForm {
 
 /// “分组设置”弹窗里正在编辑的内容。
 pub struct GroupForm {
+    pub actions: crate::automation::GroupActions,
+    pub token_path: Entity<InputState>,
+    pub before: Entity<EditorState>,
+    pub after: Entity<EditorState>,
     pub folder: String,
     pub base: Entity<InputState>,
     pub headers: Vec<Row>,
@@ -174,6 +179,7 @@ pub enum ReqTab {
     Asserts,
     Extracts,
     Options,
+    Scripts,
     Note,
     Source,
 }
@@ -228,6 +234,8 @@ pub struct Message {
 /// 一个长连接和它收到的内容；断开后内容还在。HTTP 请求只有响应是事件流时才有。
 #[derive(Default)]
 pub struct Stream {
+    pub raw: Option<crate::sse::RawSse>,
+    pub raw_view: Option<crate::sse::View>,
     pub live: Option<Live>,
     pub connected: bool,
     pub messages: Vec<Message>,
@@ -321,6 +329,9 @@ pub struct Roundtrip {
     pub auth: AuthForm,
     pub group_form: GroupForm,
     pub note: Entity<EditorState>,
+    pub before: Entity<EditorState>,
+    pub after: Entity<EditorState>,
+    pub script_log: HashMap<usize, String>,
     pub body: Entity<EditorState>,
     pub variables: Entity<EditorState>,
     /// 这两个编辑器里标出来的 `{{名称}}`。
@@ -373,7 +384,19 @@ impl Roundtrip {
         let url = cx.new(|cx| InputState::new(window, cx).placeholder(t("输入地址，或粘贴 cURL")));
         let auth = AuthForm::new(window, cx);
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("https://api.example.com"));
-        let group_form = GroupForm { folder: String::new(), base, headers: vec![], auth: AuthForm::new(window, cx) };
+        let script = |cx: &mut Context<Self>, window: &mut Window| cx.new(|cx| EditorState::new(window, cx).language("javascript").soft_wrap(true));
+        let before = script(cx, window);
+        let after = script(cx, window);
+        let group_form = GroupForm {
+            actions: Default::default(),
+            token_path: cx.new(|cx| InputState::new(window, cx).placeholder("$.data.access_token")),
+            before: script(cx, window),
+            after: script(cx, window),
+            folder: String::new(),
+            base,
+            headers: vec![],
+            auth: AuthForm::new(window, cx),
+        };
         let note = cx.new(|cx| EditorState::new(window, cx).language("markdown").line_number(false).soft_wrap(true).placeholder(t("写给自己和同事看的说明，可以用 Markdown，不会发送")));
         let timeout = cx.new(|cx| InputState::new(window, cx).validate(|text, _| text.len() <= 6 && text.chars().all(|c| c.is_ascii_digit())));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(t("搜索，或 $.路径")));
@@ -443,6 +466,8 @@ impl Roundtrip {
                 _ => {}
             }),
             cx.subscribe(&timeout, typed),
+            cx.subscribe(&before, edited),
+            cx.subscribe(&after, edited),
             cx.subscribe(&note, edited),
             cx.subscribe(&body, edited),
             cx.subscribe(&variables, edited),
@@ -524,6 +549,9 @@ impl Roundtrip {
             auth,
             group_form,
             note,
+            before,
+            after,
+            script_log: HashMap::new(),
             body,
             variables,
             marks,
@@ -563,6 +591,7 @@ impl Roundtrip {
 
     /// 打开集合文件夹，没有就建一个空的。
     pub fn enter_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.script_log.clear();
         self.exchanges.clear();
         self.streams.clear();
         self.runner = Runner::default();
@@ -790,10 +819,12 @@ impl Roundtrip {
         let extracts = self.extracts.iter().map(|x| Extract { name: text(&x.name).trim().into(), source: text(&x.source) }).filter(|x| !x.name.is_empty() || !x.source.is_empty()).collect();
         let (stay, timeout) = (self.stay, text(&self.timeout).parse().ok());
         let (auth, oauth) = self.auth.read(cx);
+        let before = self.before.read(cx).value().to_string();
+        let after = self.after.read(cx).value().to_string();
         let note = self.note.read(cx).value().to_string();
         let (url, body, variables, method) = (text(&self.url), self.body.read(cx).value().to_string(), self.variables.read(cx).value().to_string(), self.method.clone());
         let Some(endpoint) = self.current.and_then(|id| self.ws.get_mut(id)) else { return };
-        *endpoint = Endpoint { url, params, headers, asserts, extracts, stay, timeout, auth, oauth, kind, body, form, file, variables, method, note, ..std::mem::take(endpoint) };
+        *endpoint = Endpoint { url, params, headers, asserts, extracts, stay, timeout, auth, oauth, kind, body, form, file, variables, method, note, before, after, ..std::mem::take(endpoint) };
     }
 
     /// 把当前接口的内容放到界面上。
@@ -807,6 +838,8 @@ impl Roundtrip {
         self.form = endpoint.form.iter().map(|f| self.form_row(f, window, cx)).collect();
         self.file = endpoint.file.clone();
         self.auth.fill(&endpoint.auth, &endpoint.oauth, window, cx);
+        self.before.update(cx, |s, cx| s.set_value(endpoint.before, window, cx));
+        self.after.update(cx, |s, cx| s.set_value(endpoint.after, window, cx));
         self.note.update(cx, |s, cx| s.set_value(endpoint.note, window, cx));
         self.url.update(cx, |s, cx| s.set_value(hints::tokens(&endpoint.url, 0), window, cx));
         self.body.update(cx, |s, cx| s.set_value(endpoint.body, window, cx));
@@ -999,6 +1032,9 @@ impl Roundtrip {
             }
         }
         let result = result.and_then(|_| self.ws.move_group(old, Some(new)));
+        if result.is_ok() && let Some(p) = self.settings.project_mut() && let Some(actions) = p.automation.remove(old) {
+            p.automation.insert(new.into(), actions);
+        }
         for folder in self.settings.collapsed.iter_mut().filter(|f| *f == old) {
             *folder = new.into();
         }
@@ -1013,6 +1049,9 @@ impl Roundtrip {
         }
         if self.group(folder).is_empty() {
             let removed = self.ws.move_group(folder, None);
+            if removed.is_ok() && let Some(p) = self.settings.project_mut() {
+                p.automation.remove(folder);
+            }
             self.report(removed, window, cx);
         }
         self.settings.collapsed.retain(|f| f != folder);
@@ -1040,21 +1079,41 @@ impl Roundtrip {
     /// 把一个分组的公共设置放到弹窗的输入框里。
     pub fn load_group(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
         let group = self.ws.group(folder);
+        let actions = self.settings.project().and_then(|p| p.automation.get(folder)).cloned().unwrap_or_default();
+        self.group_form.token_path.update(cx, |s, cx| s.set_value(actions.path.clone(), window, cx));
+        self.group_form.before.update(cx, |s, cx| s.set_value(actions.before.clone(), window, cx));
+        self.group_form.after.update(cx, |s, cx| s.set_value(actions.after.clone(), window, cx));
+        self.group_form.actions = actions;
         self.group_form.folder = folder.into();
         self.group_form.base.update(cx, |s, cx| s.set_value(hints::tokens(&group.base, 0), window, cx));
         self.group_form.headers = group.headers.iter().map(|p| self.header_row(p, window, cx)).collect();
         self.group_form.auth.fill(&group.auth, &group.oauth, window, cx);
     }
 
-    pub fn save_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let form = &self.group_form;
         let (auth, oauth) = form.auth.read(cx);
         let group = Group { base: form.base.read(cx).value().trim().into(), headers: pairs(&form.headers, cx), auth, oauth };
         let folder = form.folder.clone();
+        let mut actions = form.actions.clone();
+        actions.path = form.token_path.read(cx).value().trim().to_string();
+        actions.before = form.before.read(cx).value().to_string();
+        actions.after = form.after.read(cx).value().to_string();
+        actions.refresh &= group.auth.kind == AuthKind::Bearer;
+        if actions.refresh && let Err(reason) = actions.token_key(&group.auth.secret).and_then(|_| actions.login_endpoint(&self.ws)) {
+            window.push_notification(toast(notification::NotificationType::Warning, tr(&reason)), cx);
+            return false;
+        }
         let saved = self.ws.set_group(&folder, group);
+        let ok = saved.is_ok();
+        if saved.is_ok() && let Some(p) = self.settings.project_mut() {
+            p.automation.insert(folder, actions);
+            self.touch(cx);
+        }
         self.report(saved, window, cx);
         // 侧边栏的筛选会比对完整的地址
         self.refresh_tree(cx);
+        ok
     }
 
     // ---- OAuth 2.0 ----
@@ -1423,7 +1482,8 @@ impl Roundtrip {
         self.flush(cx);
         let Some(endpoint) = self.ws.get(id).cloned() else { return };
         if endpoint.protocol.is_live() {
-            return self.toggle_stream(id, &endpoint, window, cx);
+            if self.disconnect(id) { return cx.notify() }
+            return self.guard_send(true, endpoint.name.clone(), move |this, window, cx| this.toggle_stream(id, &endpoint, window, cx), window, cx);
         }
         // 还在收事件流时再点一次就是断开，收到的内容留着
         if self.disconnect(id) {
@@ -1457,6 +1517,14 @@ impl Roundtrip {
     }
 
     fn launch(&mut self, id: usize, endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) {
+        let needs_confirmation = !automation::safe(&endpoint) || matches!(self.refresh_for(&endpoint), Ok(Some(_)));
+        self.guard_send(needs_confirmation, format!("{} {}", endpoint.method, endpoint.name), move |this, window, cx| {
+            this.start_request(id, endpoint.clone(), window, cx);
+        }, window, cx);
+    }
+
+    fn start_request(&mut self, id: usize, endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) {
+        self.script_log.remove(&id);
         self.streams.remove(&id);
         (self.past, self.opening, self.versus) = (None, None, None);
         let work = self.execute(&endpoint, cx);
@@ -1465,15 +1533,21 @@ impl Roundtrip {
         let resolved = self.ws.resolve(&endpoint);
         secrets.extend(Some(resolved.auth.secret.clone()).filter(|s| model::is_literal_secret(s)));
         let plan = self.plan(&resolved, &self.vars()).ok().flatten();
-        let env = self.settings.env.clone();
+        let env = self.env_name();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
+            if let Ok((_, _, effects)) = &result {
+                secrets.extend(effects.changes.iter().filter(|(key, _)| model::is_secret(key)).map(|(_, value)| value.clone()));
+            }
             secrets.extend(plan.and_then(|plan| plan.saved()).map(|token| token.access));
             this.update_in(cx, |this, window, cx| {
-                let saved = this.history.add(id, this.ws.path_of(id), &endpoint, result.as_ref().map(|(outcome, _)| outcome), &secrets);
+                let saved = this.history.add(id, this.ws.path_of(id), &endpoint, result.as_ref().map(|(outcome, _, _)| outcome), &secrets);
                 this.watch(saved, window, cx);
                 let (exchange, feed) = match result {
-                    Ok((outcome, feed)) => (Exchange::Done(Box::new(outcome)), feed),
+                    Ok((outcome, feed, effects)) => {
+                        this.apply_effects(id, &env, effects, window, cx);
+                        (Exchange::Done(Box::new(outcome)), feed)
+                    }
                     Err(message) => (Exchange::Failed(message), None),
                 };
                 if let Exchange::Done(outcome) = &exchange {
@@ -1482,8 +1556,9 @@ impl Roundtrip {
                 // 等响应时标签已经关了，就不留内容
                 if this.open.contains(&id) {
                     if let Some(feed) = feed {
+                        let raw = feed.raw.clone();
                         this.attach(id, |emit| http::follow(feed, emit), window, cx);
-                        this.time_stream(id, cx);
+                        this.time_stream(id, raw, cx);
                     }
                     this.exchanges.insert(id, exchange);
                 } else {
@@ -1507,10 +1582,17 @@ impl Roundtrip {
         cx.notify();
     }
 
+    fn apply_effects(&mut self, id: usize, env: &str, effects: Effects, window: &mut Window, cx: &mut Context<Self>) {
+        self.script_log.insert(id, effects.log);
+        let changes: Vec<_> = effects.changes.into_iter().map(|(name, value)| {
+            Extracted { rule: Extract { name, source: String::new() }, value: Some(value) }
+        }).collect();
+        self.keep_extracted(env, &changes, window, cx);
+    }
+
     /// 把取到的值存进发送时的那个环境。
     fn keep_extracted(&mut self, env: &str, list: &[Extracted], window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.ws.envs.iter().position(|e| e.name == env).unwrap_or(0);
-        let Some(env) = self.ws.envs.get_mut(at) else { return };
+        let Some(env) = self.ws.envs.iter_mut().find(|e| e.name == env) else { return };
         let mut changed = false;
         for Extracted { rule, value } in list {
             if let Some(value) = value && env.vars.get(&rule.name) != Some(value) {
@@ -1620,20 +1702,50 @@ impl Roundtrip {
     }
 
     /// 在后台发送、检查断言并取值。响应是事件流时不检查，连同还没读的连接一起返回。丢掉返回值就停止接收。
-    pub fn execute(&self, endpoint: &Endpoint, cx: &App) -> impl Future<Output = Result<(Outcome, Option<http::Feed>), String>> + use<> {
-        let vars = self.vars();
-        let endpoint = &self.ws.resolve(endpoint);
-        let (request, plan, network) = (Self::build(endpoint, &vars), self.plan(endpoint, &vars), self.network(endpoint, cx));
+    fn execute(&self, endpoint: &Endpoint, cx: &App) -> impl Future<Output = Result<(Outcome, Option<http::Feed>, Effects), String>> + use<> {
+        let mut vars = self.vars();
+        let hooks = self.scripts(endpoint);
+        let refresh = self.refresh_for(endpoint).map(|r| r.map(|r| {
+            let network = self.network(&r.login, cx);
+            (r, network)
+        }));
+        let mut endpoint = self.ws.resolve(endpoint);
+        let network = self.network(&endpoint, cx);
+        let (root, vault) = (self.ws.root.clone(), self.vault.clone());
         let (mut asserts, mut extracts) = (endpoint.asserts.clone(), endpoint.extracts.clone());
         extracts.retain(|x| model::is_name(&x.name) && !x.source.trim().is_empty());
         let guard = Cancel::default();
         let stop = guard.0.clone();
         let work = cx.background_spawn(async move {
-            let (request, plan, net) = (request?, plan?, network()?);
-            let http::Reply { response, feed, sent, hops } = match plan {
+            let (hooks, refresh, net) = (hooks?, refresh?, network()?);
+            let mut effects = Effects::default();
+            effects.run(&hooks.before, &mut endpoint, &mut vars, None)?;
+            let pending_refresh = match refresh {
+                Some((config, network)) => {
+                    if vars.get(&config.key).is_none_or(|s| s.trim().is_empty()) {
+                        let token = config.renew(&vars, &network()?, &stop)?;
+                        vars.insert(config.key.clone(), token.clone());
+                        effects.changes.insert(config.key.clone(), token);
+                        None
+                    } else {
+                        Some((config, network))
+                    }
+                }
+                None => None,
+            };
+            let request = Self::build(&endpoint, &vars)?;
+            let mut reply = match Plan::new(&root, &endpoint, &vars, &vault)? {
                 Some(plan) => authorized(request, &plan, &net, &stop)?,
                 None => http::exchange(&request, &net, &stop)?,
             };
+            if let Some((config, network)) = pending_refresh
+                && reply.feed.is_none() && Refresh::expired(&reply.response) {
+                let token = config.renew(&vars, &network()?, &stop)?;
+                vars.insert(config.key.clone(), token.clone());
+                effects.changes.insert(config.key, token);
+                reply = http::exchange(&Self::build(&endpoint, &vars)?, &net, &stop)?;
+            }
+            let http::Reply { response, feed, sent, hops } = reply;
             if feed.is_some() {
                 asserts.clear();
                 extracts.clear();
@@ -1642,9 +1754,13 @@ impl Roundtrip {
             let mut sources = asserts.iter().map(|a| &a.source).chain(extracts.iter().map(|x| &x.source));
             let parsed = response.body.len() <= crate::response::HANDLED && sources.any(|s| s.trim().starts_with('$'));
             let json = parsed.then(|| serde_json::from_slice(&response.body).ok()).flatten();
-            let checks = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
+            let mut checks: Vec<_> = asserts.into_iter().map(|a| (a.clone(), model::check(&a, &response, json.as_ref(), &vars))).collect();
             let extracted = extracts.into_iter().map(|x| model::extract(x, &response, json.as_ref())).collect();
-            Ok((Outcome { sent, views: crate::response::views(&response), response, checks, extracted, hops }, feed))
+            if feed.is_none() && let Err(message) = effects.run(&hooks.after, &mut endpoint, &mut vars, Some(&response)) {
+                effects.log.push_str(&message);
+                checks.push((Assert { source: "JavaScript".into(), op: Op::Eq, expect: "OK".into() }, Checked { ok: false, got: Some(message) }));
+            }
+            Ok((Outcome { sent, views: crate::response::views(&response), response, checks, extracted, hops }, feed, effects))
         });
         async move {
             let _guard = guard;
@@ -1689,8 +1805,9 @@ impl Roundtrip {
     }
 
     /// 事件流还在收，耗时就接着算，隔一会儿更新一次界面。
-    fn time_stream(&mut self, id: usize, cx: &mut Context<Self>) {
+    fn time_stream(&mut self, id: usize, raw: crate::sse::RawSse, cx: &mut Context<Self>) {
         let Some(stream) = self.streams.get_mut(&id) else { return };
+        stream.raw = Some(raw);
         stream.since = Some(Instant::now());
         // 刚记下的就是这一次
         stream.visit = self.history.visits.first().map(|v| v.key);
@@ -1766,7 +1883,7 @@ impl Roundtrip {
 
     /// 有断言或者取值的接口。要用到别的接口取出来的变量时，排到那个接口后面。
     pub fn testable(&self) -> Vec<(usize, &Endpoint)> {
-        let list: Vec<(usize, &Endpoint)> = self.ws.endpoints.iter().map(|e| (e.id, &e.endpoint)).filter(|(_, e)| !e.protocol.is_live() && !(e.asserts.is_empty() && e.extracts.is_empty())).collect();
+        let list: Vec<(usize, &Endpoint)> = self.ws.endpoints.iter().map(|e| (e.id, &e.endpoint)).filter(|(_, e)| !e.protocol.is_live() && !(e.asserts.is_empty() && e.extracts.is_empty() && e.after.trim().is_empty())).collect();
         if list.iter().all(|(_, e)| e.extracts.is_empty()) {
             return list;
         }
@@ -1808,23 +1925,34 @@ impl Roundtrip {
         self.flush(cx);
         let broken = |id: &usize| self.runner.results.get(id).is_some_and(|r| r.problem.is_some());
         let ids: Vec<usize> = self.scoped().into_iter().map(|(id, _)| id).filter(|id| !self.runner.skip.contains(id) && (!failed || broken(id))).collect();
+        let dangerous = ids.iter().filter_map(|id| self.ws.get(*id)).any(|e| !automation::safe(e) || matches!(self.refresh_for(e), Ok(Some(_))));
+        self.guard_send(dangerous, format!("{} · {}", t("批量测试"), ids.len()), move |this, window, cx| {
+            this.start_batch(ids.clone(), failed, window, cx);
+        }, window, cx);
+    }
+
+    fn start_batch(&mut self, ids: Vec<usize>, failed: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.runner.results.retain(|id, _| failed && !ids.contains(id));
-        let (env, retries) = (self.settings.env.clone(), self.settings.retries);
+        let (env, retries) = (self.env_name(), self.settings.retries);
+        let safety = self.safety();
+        let requests: Vec<_> = ids.into_iter().filter_map(|id| self.ws.get(id).cloned().map(|e| (id, e))).collect();
         self.runner.task = Some(cx.spawn_in(window, async move |this, cx| {
-            for id in ids {
+            for (id, endpoint) in requests {
                 for retried in 0..=retries {
                     let Ok(Some(work)) = this.update(cx, |this, cx| {
                         this.runner.now = Some(id);
                         cx.notify();
-                        this.ws.get(id).cloned().map(|e| this.execute(&e, cx))
+                        (this.env_name() == env && this.safety() == safety).then(|| this.execute(&endpoint, cx))
                     }) else {
                         break;
                     };
-                    let result = work.await.and_then(|(outcome, feed)| match feed {
-                        Some(_) => Err("返回的是事件流，批量测试暂不支持".into()),
-                        None => Ok(outcome),
-                    });
+                    let result = work.await;
                     let passed = this.update_in(cx, |this, window, cx| {
+                        let result = result.and_then(|(outcome, feed, effects)| {
+                            if feed.is_some() { return Err("返回的是事件流，批量测试暂不支持".into()) }
+                            this.apply_effects(id, &env, effects, window, cx);
+                            Ok(outcome)
+                        });
                         if let Ok(outcome) = &result {
                             this.keep_extracted(&env, &outcome.extracted, window, cx);
                         }

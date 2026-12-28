@@ -143,6 +143,14 @@ impl Roundtrip {
                     .child(close),
             )
         });
+        let safety = self.safety();
+        let tint = match safety.color {
+            1 => Some(cx.theme().green),
+            2 => Some(rgb(0x438bea).into()),
+            3 => Some(rgb(0xef9135).into()),
+            4 => Some(cx.theme().red),
+            _ => None,
+        };
         let envs: Vec<SharedString> = self.ws.envs.iter().map(|e| e.name.clone().into()).collect();
         // 标签放不下、会滚出去时，用“第几个 / 总数”提示，点开能看到全部。
         // 放不放得下看上一帧的排版，变了就再画一次
@@ -198,7 +206,8 @@ impl Roundtrip {
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
                 .children(counter.map(|counter| div().flex_shrink_0().child(counter)))
                 .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
-                .child(picker("env", Some((Glyph::Braces, t("当前环境"))), None, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
+                .when(safety.mode != 0, |e| e.child(div().text_color(cx.theme().red).child(if safety.mode == 2 { t("只读") } else { t("写入需确认") })))
+                .child(picker("env", Some((Glyph::Braces, t("当前环境"))), tint, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
         )
     }
 
@@ -350,6 +359,17 @@ impl Roundtrip {
             let Some(endpoint) = this.ws.get(id).filter(|_| !entry.is_folder()) else {
                 let view = view.clone();
                 let (target, folder) = (view.clone(), item.id.trim_start_matches('/').to_string());
+                let settings = (!folder.is_empty()).then(|| {
+                    let target = target.clone();
+                    let folder = folder.clone();
+                    div().invisible().group_hover("folder-row", |e| e.visible()).child(
+                        Button::new(("folder-settings", ix)).ghost().xsmall().icon(Glyph::Settings2)
+                            .tooltip(t("分组设置")).on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                target.update(cx, |this, cx| this.settings_dialog(folder.clone(), window, cx));
+                            })
+                    )
+                });
                 // 分组只负责展开收起，选中行仍然留给当前接口
                 let keep = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let view = view.clone();
@@ -358,11 +378,12 @@ impl Roundtrip {
                 let row = row.drag_over::<Dragged>(|style, _, _, cx| style.bg(cx.theme().drop_target)).on_drop(move |dragged: &Dragged, window, cx| target.update(cx, |this, cx| this.move_to(dragged.id, &folder, None, window, cx)));
                 let arrow = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
                 return row.text_size(px(size - 1.)).on_click(keep).child(
-                    h_flex()
+                    h_flex().group("folder-row")
                         .gap_1()
                         .text_color(cx.theme().muted_foreground)
                         .child(Icon::new(arrow).size_3())
                         .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
+                        .children(settings)
                         .child(item.children.len().to_string()),
                 );
             };
@@ -562,6 +583,36 @@ impl Roundtrip {
         });
     }
 
+    pub fn guard_send(&mut self, dangerous: bool, label: String,
+        send: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let policy = self.safety();
+        if !dangerous || policy.mode == 0 {
+            return send(self, window, cx);
+        }
+        if policy.mode == 2 {
+            return window.push_notification(toast(NotificationType::Warning, t("只读环境仅允许 GET、HEAD 和 OPTIONS 请求")), cx);
+        }
+        let view = cx.entity();
+        let name = self.env_name();
+        let root = self.ws.root.clone();
+        let send = Rc::new(send);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (view, name, root, send) = (view.clone(), name.clone(), root.clone(), send.clone());
+            alert.title(tf("确认向环境“{}”发送？", &[&name]))
+                .description(tf("{} 可能写入数据或触发自动登录。", &[&label]))
+                .button_props(DialogButtonProps::default().show_cancel(true).ok_text(t("发送")).ok_variant(button::ButtonVariant::Danger).cancel_text(t("取消")))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.ws.root == root && this.env_name() == name && this.safety() == policy {
+                            send(this, window, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
     pub fn delete_dialog(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.ws.get(id).map(|e| e.name.clone()) else { return };
         let view = cx.entity();
@@ -579,15 +630,17 @@ impl Roundtrip {
     }
 
     /// 分组的公共设置：基础地址、请求头和鉴权。
-    fn settings_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn settings_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
         self.load_group(&folder, window, cx);
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let form = view.update(cx, |this, cx| this.settings_form(cx).into_any_element());
+            let form = view.update(cx, |this, cx| div().id("group-content").max_h(px(480.)).overflow_y_scroll().child(this.settings_form(cx)).into_any_element());
             let save = view.clone();
             dialog.title(tf("“{}”的分组设置", &[&folder])).w(px(660.)).on_ok(|_, _, _| false).child(form).footer(h_flex().justify_end().gap_2().child(cancel_button()).child(Button::new("dialog-ok").primary().label(t("保存")).on_click(move |_, window, cx| {
-                save.update(cx, |this, cx| this.save_group(window, cx));
-                window.close_dialog(cx);
+                if save.update(cx, |this, cx| this.save_group(window, cx)) {
+                    window.close_dialog(cx);
+                }
             })))
         });
     }
@@ -605,6 +658,7 @@ impl Roundtrip {
             .child(base)
             .child(headers)
             .child(auth)
+            .child(self.script_editors(true, cx))
     }
 
     fn group_dialog(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {

@@ -5,6 +5,7 @@ edition = "2024"
 description = "用 GPUI Kit 写的本地 API 客户端"
 
 [dependencies]
+rquickjs = "0.11"
 gpui-kit = { version = "=1.1.0", features = ["tree-sitter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

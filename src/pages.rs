@@ -234,9 +234,30 @@ impl Roundtrip {
         });
         let rows: Vec<_> = rows.collect();
         let adding = h_flex().pl(px(16.)).py_2().flex_shrink_0().child(Button::new("add-var").ghost().small().icon(IconName::Plus).label(t("添加变量")).on_click(cx.listener(|this, _, window, cx| this.add_var(window, cx))));
-        v_flex().size_full().child(page_head(t("环境变量"), hint, cx)).child(bar).child(
+        let safety = self.safety();
+        let protection = h_flex().px_6().pb_3().gap_2().flex_shrink_0()
+            .child(t("环境颜色"))
+            .child(picker("env-color", None, None, ["默认", "绿色", "蓝色", "橙色", "红色"].map(t).to_vec(), safety.color, cx, |this, color, _, cx| {
+                this.set_safety(Some(color), None, cx);
+            }))
+            .child(t("请求保护"))
+            .child(segments("safety", safety.mode, [t("普通"), t("写入需确认"), t("只读")], cx).small().on_click(cx.listener(|this, mode: &usize, _, cx| {
+                this.set_safety(None, Some(*mode), cx);
+            })));
+        v_flex().size_full().child(page_head(t("环境变量"), hint, cx)).child(bar).child(protection).child(
             v_flex().id("envs").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.env_scroll).child(titles).children(rows).child(adding),
         )
+    }
+
+    fn set_safety(&mut self, color: Option<usize>, mode: Option<usize>, cx: &mut Context<Self>) {
+        let name = self.env_name();
+        let mut safety = self.safety();
+        if let Some(color) = color { safety.color = color }
+        if let Some(mode) = mode { safety.mode = mode }
+        if let Some(p) = self.settings.project_mut() {
+            p.environments.insert(name, safety);
+            self.touch(cx);
+        }
     }
 
     fn env_dialog(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -272,6 +293,16 @@ impl Roundtrip {
                 let was = self.env_index() == ix;
                 // 密钥按环境名存放，改名要连同密钥一起搬
                 let vars = self.ws.envs[ix].vars.clone();
+                if let Some(p) = self.settings.project_mut() {
+                    let old = &self.ws.envs[ix].name;
+                    let mut safety = p.environments.remove(old).unwrap_or_else(|| crate::automation::Safety::infer(old));
+                    let inferred = crate::automation::Safety::infer(&name);
+                    if name != *old && inferred.mode > 0 {
+                        safety.mode = safety.mode.max(inferred.mode);
+                        safety.color = inferred.color;
+                    }
+                    p.environments.insert(name.clone(), safety);
+                }
                 self.ws.clear_env_secrets(ix);
                 self.ws.envs[ix] = Env { name: name.clone(), vars };
                 if was {
@@ -304,6 +335,7 @@ impl Roundtrip {
                         if let Some(ix) = this.ws.envs.iter().position(|e| e.name == target) {
                             this.ws.clear_env_secrets(ix);
                             this.ws.envs.remove(ix);
+                            if let Some(p) = this.settings.project_mut() { p.environments.remove(&target); }
                             if this.ws.envs.is_empty() {
                                 this.ws.envs.push(Env::blank());
                             }

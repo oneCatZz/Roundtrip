@@ -75,6 +75,9 @@ pub struct Project {
     pub ca: String,
     /// 不保存也不带 Cookie。
     pub no_cookies: bool,
+    pub environments: HashMap<String, crate::automation::Safety>,
+    pub automation: HashMap<String, crate::automation::GroupActions>,
+    pub allow_scripts: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,7 +505,7 @@ impl Workspace {
     // ---- 分组的公共设置 ----
 
     /// 从最近的分组到最外层，有公共设置的都列出来。
-    fn chain(&self, folder: &str) -> Vec<(&str, &Group)> {
+    pub fn chain(&self, folder: &str) -> Vec<(&str, &Group)> {
         let folder = tidy(folder);
         let mut at = Some(folder.as_str());
         let mut out = vec![];

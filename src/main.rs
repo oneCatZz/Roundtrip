@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod automation;
 mod body;
 mod codegen;
 mod cookies;
@@ -26,6 +27,7 @@ mod response;
 mod secrets;
 mod settings;
 mod shell;
+mod sse;
 mod store;
 mod theme;
 #[cfg(windows)]

@@ -15,9 +15,9 @@ use std::{
 };
 
 /// 一行最多这么多字节，更长的接着排到下一行。
-const WIDTH: usize = 400;
+pub(crate) const WIDTH: usize = 400;
 /// 每隔这么多行记一个位置，中间的现找，几百万行也只占很少内存。
-const STRIDE: usize = 64;
+pub(crate) const STRIDE: usize = 64;
 
 /// 可以在后台算好的部分。
 pub struct Index {
@@ -31,7 +31,7 @@ pub struct Index {
 }
 
 /// 从 `at` 开始的一行在哪里结束，以及下一行从哪里开始。
-fn row_end(text: &[u8], at: usize) -> (usize, usize) {
+pub(crate) fn row_end(text: &[u8], at: usize) -> (usize, usize) {
     let rest = &text[at..text.len().min(at + WIDTH + 1)];
     if let Some(n) = rest.iter().position(|b| *b == b'\n') {
         return (at + n, at + n + 1);

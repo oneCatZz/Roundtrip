@@ -5,6 +5,7 @@ use crate::{
     body::{Content, MAX_BODY, Sink, TOO_LARGE},
     cookies,
     net::{Net, Proxy},
+    sse::RawSse,
 };
 use brotli_decompressor::DecompressorWriter;
 use flate2::write::{MultiGzDecoder, ZlibDecoder};
@@ -716,7 +717,7 @@ fn attempt(request: &Request, target: &Target, net: &Net, stop: &Stop, reuse: bo
     // 出错时的响应会正常结束，按普通响应读完
     if events && !empty && (200..300).contains(&status) {
         stop.release();
-        let feed = Feed { stream, socket, payload: Payload::new(&headers, data, vec![]) };
+        let feed = Feed { stream, socket, raw: RawSse::default(), payload: Payload::new(&headers, data, vec![]) };
         return Ok((Response { status, reason, headers, body: Content::default(), timing }, Some(feed)));
     }
     // 拆好的内容马上解压、存走，这里只留还没拆的
@@ -1031,6 +1032,7 @@ fn run_ws(request: &Request, net: &Net, stop: &AtomicBool, inbox: &mpsc::Receive
 
 /// 已经收到响应头、还没读事件的连接；丢掉它就会断开。
 pub struct Feed {
+    pub raw: RawSse,
     stream: Box<dyn Stream>,
     socket: TcpStream,
     payload: Payload<Vec<u8>>,
@@ -1038,7 +1040,7 @@ pub struct Feed {
 
 impl Feed {
     fn run(self, stop: &AtomicBool, emit: &mut dyn FnMut(Event) -> bool) -> Result<(), String> {
-        let Feed { mut stream, socket, mut payload } = self;
+        let Feed { mut stream, socket, mut payload, raw } = self;
         socket.set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
         if !emit(Event::Open) {
             return Ok(());
@@ -1047,7 +1049,9 @@ impl Feed {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             let ended = payload.advance()?;
-            events.buffer.append(payload.decoder.out());
+            let decoded = payload.decoder.out();
+            raw.append(decoded).map_err(|e| format!("写临时文件失败：{e}"))?;
+            events.buffer.append(decoded);
             while let Some((name, data)) = events.next() {
                 if !emit(Event::In(name, data)) {
                     return Ok(());

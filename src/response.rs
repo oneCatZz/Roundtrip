@@ -792,12 +792,16 @@ impl Roundtrip {
             _ => "txt",
         };
         let name = file_name(&response).unwrap_or_else(|| format!("response.{extension}"));
+        self.save_response_file(&name, move |path| std::fs::write(path, &*response.body), window, cx);
+    }
+
+    fn save_response_file(&self, name: &str, write: impl FnOnce(&std::path::Path) -> std::io::Result<()> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
         let folder = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
-        let path = cx.prompt_for_new_path(&folder, Some(&name));
+        let path = cx.prompt_for_new_path(&folder, Some(name));
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(path))) = path.await else { return };
             let target = path.clone();
-            let saved = cx.background_spawn(async move { std::fs::write(&target, &*response.body) }).await;
+            let saved = cx.background_spawn(async move { write(&target) }).await;
             cx.update(|window, cx| match saved {
                 Ok(()) => {
                     let shown = path.display().to_string();
@@ -840,6 +844,34 @@ impl Roundtrip {
         v_flex().p_4().gap_3().children(rows).children(note.map(|note| div().text_color(cx.theme().muted_foreground).child(note))).child(line(t("合计"), None, elapsed(response.total())).font_weight(FontWeight::SEMIBOLD))
     }
 
+    fn raw_actions(&self, id: usize, cx: &mut Context<Self>) -> Div {
+        let copy = Button::new("copy-sse").ghost().xsmall().icon(IconName::Copy).tooltip(t("复制原文"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let Some(raw) = this.streams.get(&id).and_then(|s| s.raw.as_ref()) else { return };
+                let snapshot = raw.snapshot();
+                cx.spawn_in(window, async move |this, cx| {
+                    let text = cx.background_spawn(async move { snapshot.text() }).await;
+                    this.update_in(cx, |this, window, cx| match text {
+                        Ok(text) => this.copy(text, "已复制", window, cx),
+                        Err(e) => window.push_notification(toast(notification::NotificationType::Error, e.to_string()), cx),
+                    }).ok();
+                }).detach();
+            }));
+        let view = cx.entity();
+        let export = Button::new("export-sse").ghost().small().label(t("导出原文")).dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                ["response.sse", "response.txt"].into_iter().fold(menu, |menu, name| {
+                    let view = view.clone();
+                    menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| view.update(cx, |this, cx| {
+                        let Some(raw) = this.streams.get(&id).and_then(|s| s.raw.as_ref()) else { return };
+                        let snapshot = raw.snapshot();
+                        this.save_response_file(name, move |path| snapshot.write_to(std::fs::File::create(path)?), window, cx);
+                    })))
+                })
+            });
+        h_flex().gap_1().child(copy).child(export)
+    }
+
     fn stream_view(&self, id: usize, protocol: Protocol, cx: &mut Context<Self>) -> impl IntoElement {
         let stream = self.streams.get(&id);
         let messages = stream.map_or(&[][..], |s| &s.messages);
@@ -847,7 +879,15 @@ impl Roundtrip {
         let waiting = stream.is_some_and(|s| s.live.is_some()) && !connected;
         let (muted, tone) = (cx.theme().muted_foreground, if connected { cx.theme().green } else { cx.theme().muted_foreground });
         let title = if protocol == Protocol::Ws { t("消息") } else { t("事件") };
-        let content = if messages.is_empty() {
+        let raw = stream.and_then(|s| s.raw.as_ref());
+        let raw_view = stream.and_then(|s| s.raw_view.as_ref());
+        let failure = match messages.last().map(|m| &m.event) {
+            Some(Event::Closed(why)) if raw_view.is_some() && !why.is_empty() => Some(tr(why)),
+            _ => None,
+        };
+        let content = if let (Some(raw), Some(view)) = (raw, raw_view) {
+            view.render(raw, self.code_font(cx), cx).into_any_element()
+        } else if messages.is_empty() {
             let (title, hint) = if protocol == Protocol::Ws { (t("还没有消息"), t("点“连接”后，收到的内容会按时间排在这里。")) } else { (t("还没有事件"), t("新收到的事件会排在这里。")) };
             scene(Some(if waiting { Route::Moving } else { Route::Idle }), title, hint, cx).into_any_element()
         } else {
@@ -858,20 +898,38 @@ impl Roundtrip {
             .child(
                 header(cx)
                     .px_3()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_color(muted).child(tf("{} 条", &[&messages.len().to_string()])))
+                    .when(raw.is_none(), |e| e.child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone())))
+                    .when(raw.is_some(), |e| e.child(
+                        segments("sse-view", raw_view.is_some() as usize, [title, t("原文")], cx).small()
+                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                                let Some(stream) = this.streams.get_mut(&id) else { return };
+                                if *ix == 0 {
+                                    stream.raw_view = None;
+                                } else if stream.raw_view.is_none() {
+                                    stream.raw_view = Some(crate::sse::View::new());
+                                }
+                                cx.notify();
+                            }))
+                    ))
+                    .when(raw_view.is_none(), |e| e.child(div().text_color(muted).child(tf("{} 条", &[&messages.len().to_string()]))))
+                    .when(raw_view.is_some(), |e| e.child(self.raw_actions(id, cx)))
                     .child(div().flex_1())
                     .child(div().size(px(7.)).rounded_full().bg(tone))
                     .child(div().text_color(tone).child(if connected { t("连接保持中") } else if waiting { t("正在连接") } else { t("未连接") }))
-                    .when(!messages.is_empty(), |e| {
+                    .when(raw.is_some() || !messages.is_empty(), |e| {
                         e.child(Button::new("clear").ghost().small().label(t("清空")).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(stream) = this.streams.get_mut(&id) {
                                 stream.messages.clear();
+                                if let Some(raw) = &stream.raw { raw.clear(); }
+                                if stream.raw_view.is_some() {
+                                    stream.raw_view = Some(crate::sse::View::new());
+                                }
                             }
                             cx.notify();
                         })))
                     }),
             )
+            .children(failure.map(|why| div().px_3().py_1().text_color(cx.theme().red).child(why)))
             .child(div().flex_1().min_h_0().child(content))
     }
 
