@@ -238,12 +238,20 @@ pub struct Stream {
     pub live: Option<Live>,
     pub connected: bool,
     pub messages: Vec<Message>,
+    pub scroll: ScrollHandle,
+    pub unread: usize,
     task: Option<Task<()>>,
     /// 事件流从什么时候开始收，收完就清空；以及定时更新耗时的任务。
     since: Option<Instant>,
     timer: Option<Task<()>>,
     /// 对应的历史记录。
     visit: Option<usize>,
+}
+
+impl Stream {
+    pub fn near_bottom(&self) -> bool {
+        (self.scroll.max_offset().y + self.scroll.offset().y).abs() < px(40.)
+    }
 }
 
 /// 发出去这么久还没有响应，“发送”才变成“取消”；在这之前再点多半是连点，不能当成取消。
@@ -343,7 +351,7 @@ pub struct Roundtrip {
 
     pub exchanges: HashMap<usize, Exchange>,
     pub streams: HashMap<usize, Stream>,
-    pub stream_scroll: ScrollHandle,
+    copied: Option<(usize, &'static str, usize, Task<()>)>,
     pub response: Entity<EditorState>,
     pub grid: Entity<TableState<crate::response::Grid>>,
     pub image: Option<Arc<RenderImage>>,
@@ -358,6 +366,7 @@ pub struct Roundtrip {
     pub path: String,
     /// 按路径没有找到内容。
     pub missed: bool,
+    pub matches: Option<usize>,
     pub res_tab: ResTab,
     pub view: BodyView,
 
@@ -560,7 +569,7 @@ impl Roundtrip {
             tab_scroll: ScrollHandle::new(),
             exchanges: HashMap::new(),
             streams: HashMap::new(),
-            stream_scroll: ScrollHandle::new(),
+            copied: None,
             response,
             grid,
             image: None,
@@ -570,6 +579,7 @@ impl Roundtrip {
             finding: None,
             path: String::new(),
             missed: false,
+            matches: None,
             res_tab: ResTab::Body,
             view: BodyView::Pretty,
             runner: Runner::default(),
@@ -1540,7 +1550,7 @@ impl Roundtrip {
             }
             secrets.extend(plan.and_then(|plan| plan.saved()).map(|token| token.access));
             this.update_in(cx, |this, window, cx| {
-                let saved = this.history.add(id, this.ws.path_of(id), &endpoint, result.as_ref().map(|(outcome, _, _)| outcome), &secrets);
+                let saved = this.history.add(id, this.ws.path_of(id), &env, &endpoint, result.as_ref().map(|(outcome, _, _)| outcome), &secrets);
                 this.watch(saved, window, cx);
                 let (exchange, feed) = match result {
                     Ok((outcome, feed, effects)) => {
@@ -1570,11 +1580,23 @@ impl Roundtrip {
             })
             .ok();
         });
-        self.exchanges.insert(id, Exchange::Sending { since: Instant::now(), _task: task });
-        // 到时间重绘一次，按钮换成“取消”
+        let since = Instant::now();
+        self.exchanges.insert(id, Exchange::Sending { since, _task: task });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(GRACE).await;
-            this.update(cx, |_, cx| cx.notify()).ok();
+            loop {
+                let active = this.update(cx, |this, cx| {
+                    if !matches!(this.exchanges.get(&id), Some(Exchange::Sending { since: start, .. }) if *start == since) {
+                        return false;
+                    }
+                    if this.current == Some(id) && this.page == Page::Request {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(active, Ok(true)) { break; }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
         })
         .detach();
         self.show_response(window, cx);
@@ -1863,14 +1885,32 @@ impl Roundtrip {
             extra += 1;
         }
         stream.messages.drain(..extra);
+        if stream.near_bottom() {
+            stream.scroll.scroll_to_bottom();
+            stream.unread = 0;
+        } else if matches!(stream.messages.last().map(|m| &m.event), Some(Event::In(..))) {
+            stream.unread += 1;
+        }
         if self.current == Some(id) {
-            // 停在底部才跟着滚，正在往上翻或展开时不打扰
-            let near = (self.stream_scroll.max_offset().y + self.stream_scroll.offset().y).abs() < px(40.);
-            if near && !self.streams[&id].messages.iter().any(|m| m.open) {
-                self.stream_scroll.scroll_to_bottom();
-            }
             cx.notify();
         }
+    }
+
+    pub fn did_copy(&self, kind: &'static str, key: usize) -> bool {
+        self.copied.as_ref().is_some_and(|(id, name, item, _)| Some(*id) == self.current && *name == kind && *item == key)
+    }
+
+    pub fn copy_inline(&mut self, kind: &'static str, key: usize, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            }).ok();
+        });
+        self.copied = Some((self.current.unwrap_or_default(), kind, key, reset));
+        cx.notify();
     }
 
     pub fn copy(&self, text: String, done: &'static str, window: &mut Window, cx: &mut App) {

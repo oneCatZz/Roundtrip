@@ -294,6 +294,32 @@ fn curl(text: &str) -> Result<Endpoint, String> {
     Ok(e)
 }
 
+/// 只保留服务地址、参数名和头名称。路径也可能含有 webhook 密钥。
+pub fn masked_curl(mut request: crate::http::Request) -> String {
+    const MASK: &str = "REDACTED";
+    request.url = url::Url::parse(&request.url).ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss") && u.host_str().is_some())
+        .map(|mut url| {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_fragment(None);
+            if url.path() != "/" { url.set_path("/REDACTED"); }
+            let keys: Vec<_> = url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+            url.set_query(None);
+            for key in keys {
+                url.query_pairs_mut().append_pair(&key, MASK);
+            }
+            url.to_string()
+        }).unwrap_or_else(|| MASK.into());
+    for (_, value) in &mut request.headers {
+        *value = MASK.into();
+    }
+    if !matches!(&request.body, Body::Text(text) if text.is_empty()) {
+        request.body = Body::Text(MASK.into());
+    }
+    to_curl(&request)
+}
+
 /// 导出 cURL；地址、请求头和请求体都已经替换好变量。
 pub fn to_curl(request: &crate::http::Request) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));

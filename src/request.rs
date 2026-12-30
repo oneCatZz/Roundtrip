@@ -108,7 +108,20 @@ impl Roundtrip {
             .gap_1()
             .child(method)
             .child(div().flex_1().min_w_0().font_family(mono).child(hints::marked(Input::new(&self.url), &Rc::new(self.vars())).appearance(false).list(&self.url_picks).aria_label(t("请求地址")).on_paste(move |item, window, cx| item.text().is_some_and(|text| importer.update(cx, |this, cx| this.import_curl(&text, window, cx))))))
+            .child(Button::new("copy-url").ghost().small()
+                .icon(if self.did_copy("url", 0) { IconName::CircleCheck } else { IconName::Copy })
+                .disabled(self.url.read(cx).value().is_empty())
+                .tooltip(t("复制地址栏内容"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let text = this.url.read(cx).value().to_string();
+                    this.copy_inline("url", 0, text, cx);
+                })))
             .child(more)
+            .when_some(crate::shell::env_color(self.safety().color, cx), |e, color| {
+                let name = self.env_name();
+                e.child(div().id("send-env").w(px(3.)).h(px(20.)).rounded_full().bg(color)
+                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)))
+            })
             .child(send.on_click(cx.listener(|this, _, window, cx| this.send(window, cx))))
     }
 
@@ -137,7 +150,8 @@ impl Roundtrip {
         };
         menu.item(item("重命名或移动", |this, id, window, cx| this.edit_dialog(Some(id), window, cx)))
             .item(item("复制一份", |this, id, window, cx| this.duplicate(id, window, cx)))
-            .item(item("复制 cURL", |this, id, window, cx| this.copy_curl(id, window, cx)))
+            .item(item("复制 cURL", |this, id, window, cx| this.copy_curl(id, false, window, cx)))
+            .item(item("复制脱敏 cURL", |this, id, window, cx| this.copy_curl(id, true, window, cx)))
             .item(item("生成代码", |this, id, window, cx| this.code_dialog(id, window, cx)))
             .item(item("在文件夹中显示", |this, id, _, cx| {
                 this.flush(cx);
@@ -200,15 +214,16 @@ impl Roundtrip {
             .text_size(px(self.settings.ui.size - 1.))
             .font_family(cx.theme().mono_font_family.clone())
             .text_color(cx.theme().muted_foreground)
-            .truncate()
-            .child(StyledText::new(url).with_highlights(marks));
+            .child(div().id("resolved-url").truncate().child(StyledText::new(url.clone()).with_highlights(marks))
+                .tooltip(move |window, cx| Tooltip::new(url.clone()).max_w(px(600.)).build(window, cx)));
         Some(line)
     }
 
-    pub fn copy_curl(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_curl(&mut self, id: usize, masked: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.store(cx);
         let Some(endpoint) = self.ws.get(id) else { return };
         match self.prepared(endpoint) {
+            Ok(request) if masked => self.copy(import::masked_curl(request), "已隐藏路径和请求值，仍包含主机名和字段名", window, cx),
             Ok(request) => self.copy(import::to_curl(&request), "已复制，变量已替换成当前环境的值", window, cx),
             Err(message) => window.push_notification(toast(notification::NotificationType::Warning, crate::i18n::tr(&message)), cx),
         }
@@ -249,9 +264,12 @@ impl Roundtrip {
                         .child(div().h(px(340.)).border_1().border_color(cx.theme().border).rounded(cx.theme().radius).overflow_hidden().child(Editor::new(&editor).font(font).appearance(false).readonly(true).h_full().aria_label(t("生成的代码"))))
                         .child(div().text_color(cx.theme().muted_foreground).child(t("变量已替换成当前环境的值，密钥也在里面，发给别人前先检查。"))),
                 )
-                .footer(h_flex().justify_end().child(Button::new("copy-code").primary().icon(IconName::Copy).label(t("复制")).on_click(move |_, window, cx| {
-                    let text = text.read(cx).value().to_string();
-                    copier.update(cx, |this, cx| this.copy(text, "已复制", window, cx));
+                .footer(h_flex().justify_end().child(Button::new("copy-code").primary().icon(if view.read(cx).did_copy("code", chosen.get()) { IconName::CircleCheck } else { IconName::Copy }).label(t("复制")).on_click({
+                    let index = chosen.get();
+                    move |_, _, cx| {
+                        let text = text.read(cx).value().to_string();
+                        copier.update(cx, |this, cx| this.copy_inline("code", index, text, cx));
+                    }
                 })))
         });
     }
@@ -362,10 +380,10 @@ impl Roundtrip {
                         .pr_2()
                         .pt_2()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(self.current.map(|id| format!("collections/{}", self.ws.path_of(id))).unwrap_or_default()))
-                        .child(Button::new("copy-source").ghost().small().label(t("复制")).on_click(cx.listener(|this, _, window, cx| {
+                        .child(crate::shell::full_label("source-path", self.current.map(|id| format!("collections/{}", self.ws.path_of(id))).unwrap_or_default()).flex_1().text_color(cx.theme().muted_foreground))
+                        .child(Button::new("copy-source").ghost().small().label(if self.did_copy("source", 0) { t("已复制") } else { t("复制") }).on_click(cx.listener(|this, _, _, cx| {
                             let text = this.source.read(cx).value().to_string();
-                            this.copy(text, "已复制", window, cx);
+                            this.copy_inline("source", 0, text, cx);
                         }))),
                 )
                 .child(div().flex_1().min_h_0().child(editor(&self.source, t("源文件")).readonly(true)))

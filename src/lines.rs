@@ -183,17 +183,18 @@ impl Lines {
 
 /// 取出 `$.data[0].id` 这样的路径指向的内容，`*` 表示每一项。直接在原文里找，不建语法树，数字保持原样。
 /// 找不到返回空；用了 `*` 时，找到的合成一个数组。
-pub fn pick(json: &[u8], path: &str) -> Option<Vec<u8>> {
+pub fn pick(json: &[u8], path: &str) -> Option<(Vec<u8>, usize)> {
     let parts: Vec<&str> = path.trim().strip_prefix('$')?.split(['.', '[', ']']).map(|p| p.trim_matches(['"', '\''])).filter(|p| !p.is_empty()).collect();
     let mut found = vec![];
     descend(json, 0, &parts, &mut found);
     if !parts.contains(&"*") {
-        return found.into_iter().next().map(|range| json[range].to_vec());
+        return found.into_iter().next().map(|range| (json[range].to_vec(), 1));
     }
     if found.is_empty() {
         return None;
     }
-    Some([b"[".as_slice(), &found.into_iter().map(|range| &json[range]).collect::<Vec<_>>().join(&b','), b"]"].concat())
+    let count = found.len();
+    Some(([b"[".as_slice(), &found.into_iter().map(|range| &json[range]).collect::<Vec<_>>().join(&b','), b"]"].concat(), count))
 }
 
 fn blank(json: &[u8], at: usize) -> usize {

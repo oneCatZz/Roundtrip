@@ -14,12 +14,13 @@ use crate::{
 };
 use gpui_kit::{
     assets::IconName as Glyph,
-    base::SelectableText,
+    base::{SelectableText, v_resizable},
     component::{
         button::{Button, ButtonVariants as _},
         diff::{Diff, DiffFile, DiffState},
         input::{Editor, EditorState, Input, default_context_menu},
         menu::{DropdownMenu as _, PopupMenuItem},
+        resizable::resizable_panel,
         tab::TabBar,
         table::{Column, DataTable, TableDelegate, TableState},
         *,
@@ -147,6 +148,7 @@ fn hex_dump(bytes: &[u8]) -> String {
 
 /// 整理好、可以直接放到界面上的响应体。
 enum Ready {
+    Filtered(Box<Ready>, usize),
     Text(String),
     Lines(Index),
     Grid(Grid),
@@ -164,12 +166,12 @@ fn prepare(response: &Response, view: BodyView, path: &str, svg: SvgRenderer) ->
     match view {
         BodyView::Pretty => {
             let mut out = Sink::default();
-            let part = if path.is_empty() { None } else { Some(lines::pick(body, path)) };
-            if matches!(part, Some(None)) {
-                return Ready::Missing;
+            if !path.is_empty() {
+                let Some((part, count)) = lines::pick(body, path) else { return Ready::Missing };
+                let done = lines::pretty(&part, &mut out).and_then(|()| out.finish());
+                return Ready::Filtered(Box::new(text(done.unwrap_or_else(|_| part.into()))), count);
             }
-            let part = part.flatten();
-            let done = lines::pretty(part.as_deref().unwrap_or(body), &mut out).and_then(|()| out.finish());
+            let done = lines::pretty(body, &mut out).and_then(|()| out.finish());
             text(done.unwrap_or_else(|_| body.clone()))
         }
         BodyView::Raw => text(body.clone()),
@@ -340,6 +342,7 @@ impl Roundtrip {
     }
 
     fn place(&mut self, ready: Ready, window: &mut Window, cx: &mut Context<Self>) {
+        self.matches = None;
         if let Some(image) = self.image.take() {
             // 解码后的图片比文件大得多，换走时把显存里的也释放掉
             cx.drop_image(image, Some(window));
@@ -353,6 +356,11 @@ impl Roundtrip {
             Ready::Grid(value) => grid = value,
             Ready::Image(image) => self.image = Some(image),
             Ready::Broken | Ready::Missing => {}
+            Ready::Filtered(content, count) => {
+                self.place(*content, window, cx);
+                self.matches = Some(count);
+                return;
+            }
         }
         self.response.update(cx, |s, cx| s.set_value(text, window, cx));
         self.grid.update(cx, |table, cx| {
@@ -429,6 +437,10 @@ impl Roundtrip {
     pub fn focus_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page == Page::Request && self.done().is_some_and(|o| !o.response.body.is_empty()) {
             self.res_tab = ResTab::Body;
+            if self.view == BodyView::Table {
+                self.view = BodyView::Raw;
+                self.show_response(window, cx);
+            }
             self.find.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
         }
@@ -442,17 +454,29 @@ impl Roundtrip {
             Some(lines) => format!("{}/{}{}", lines.now + 1, lines.found(), if lines.found() == lines::MOST { "+" } else { "" }),
             None => self.response.read(cx).search_session().matcher.label(),
         };
-        let step = |id: &'static str, icon, tip: SharedString, forward: bool, cx: &mut Context<Self>| Button::new(id).ghost().xsmall().icon(icon).tooltip(tip).on_click(cx.listener(move |this, _, _, cx| this.find_next(forward, cx)));
+        let no_hits = label == "0/0";
+        let step = |id: &'static str, icon, tip: SharedString, forward: bool, cx: &mut Context<Self>| Button::new(id).ghost().xsmall().icon(icon).disabled(no_hits || self.finding.is_some()).tooltip(tip).on_click(cx.listener(move |this, _, _, cx| this.find_next(forward, cx)));
         h_flex()
             .flex_1()
             .min_w_0()
             .justify_end()
             .gap_1()
-            .child(div().min_w(px(80.)).max_w(px(180.)).flex_1().child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
+            .child(div().min_w(px(64.)).max_w(px(220.)).flex_1()
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.find.update(cx, |s, cx| s.set_value("", window, cx));
+                        this.find_changed(window, cx);
+                        window.blur();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
+            .children(self.matches.map(|n| div().flex_shrink_0().font_family(cx.theme().mono_font_family.clone()).child(tf("{} 项", &[&n.to_string()]))))
+            .when(self.missed, |e| e.child(div().text_color(cx.theme().red).child("0")))
             .when(searching, |e| {
-                e.child(div().flex_shrink_0().text_color(cx.theme().muted_foreground).child(label))
-                    .child(step("find-previous", IconName::ChevronUp, t("上一处"), false, cx))
-                    .child(step("find-next", IconName::ChevronDown, t("下一处"), true, cx))
+                e.child(div().flex_shrink_0().font_family(cx.theme().mono_font_family.clone()).text_color(if no_hits { cx.theme().red } else { cx.theme().muted_foreground }).child(label))
+                    .child(step("find-previous", IconName::ChevronUp, format!("{}  Shift+Enter", t("上一处")).into(), false, cx))
+                    .child(step("find-next", IconName::ChevronDown, format!("{}  Enter", t("下一处")).into(), true, cx))
             })
     }
 
@@ -499,6 +523,14 @@ impl Roundtrip {
             let same = self.history.visits.iter().filter(|v| v.id == visit.id && v.key != visit.key && v.size.is_some());
             others.extend(same.filter_map(|v| Some((v.key, format!("{}  {}", v.when(false), v.status?)))));
         }
+        let target = self.env_name();
+        let environment = |name: &str| if name.is_empty() { t("无环境").to_string() } else { name.to_string() };
+        let changed = visit.environment.as_ref().is_some_and(|old| old != &target);
+        let route = match &visit.environment {
+            Some(old) if changed => format!("{} → {}", environment(old), environment(&target)),
+            _ => tf("重发至 {}", &[&environment(&target)]),
+        };
+        let tone = if changed { cx.theme().yellow } else { crate::shell::env_color(self.safety().color, cx).unwrap_or(cx.theme().foreground) };
         let chosen = self.versus.as_ref().map(|v| v.other);
         let view = cx.entity();
         let versus = Button::new("compare").ghost().small().label(t("对比")).dropdown_caret(true).disabled(others.is_empty()).tooltip(if others.is_empty() { t("这个接口还没有别的响应可以对比") } else { t("和另一次响应对比") }).dropdown_menu(move |menu, _, _| {
@@ -516,6 +548,8 @@ impl Roundtrip {
                 .flex_shrink_0()
                 .bg(cx.theme().muted)
                 .child(div().flex_1().min_w_0().truncate().child(tf("历史记录 {}", &[&visit.when(false)])))
+                .child(div().id("replay-env").max_w(relative(0.4)).truncate().text_color(tone).child(route.clone())
+                    .tooltip(move |window, cx| Tooltip::new(route.clone()).build(window, cx)))
                 .child(versus)
                 .child(Button::new("resend").ghost().small().label(t("重新发送")).tooltip(t("按当时的内容再发一次，变量用现在的值")).on_click(cx.listener(|this, _, window, cx| this.resend(window, cx))))
                 .child(Button::new("leave-past").ghost().small().label(t("回到最新")).on_click(cx.listener(|this, _, window, cx| this.leave_past(window, cx)))),
@@ -571,7 +605,11 @@ impl Roundtrip {
                         })))),
                 );
             }
-            Some(_) => return frame.child(scene(Some(Route::Moving), t("等待响应"), t("随时可以点“取消”。"), cx)),
+            Some(Exchange::Sending { since, .. }) => {
+                let took = since.elapsed();
+                return frame.child(scene(Some(Route::Moving), t("等待响应"), t("随时可以点“取消”。"), cx)
+                    .when(self.waiting(id), |e| e.child(div().mt_2().font_family(cx.theme().mono_font_family.clone()).child(format!("{:.1} s", took.as_secs_f32())))));
+            }
             None => return frame.child(scene(Some(Route::Idle), t("还没有响应"), tf("点“发送”，或按 {}", &[send_keys()]), cx)),
         };
         let response = &outcome.response;
@@ -633,8 +671,8 @@ impl Roundtrip {
                                 .child(div().size(px(7.)).rounded_full().bg(color))
                                 .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(status)),
                         )
-                        .child(div().text_color(muted).child(elapsed(response.total())))
-                        .when(wide && !events, |e| e.child(div().text_color(muted).child(size_text(response.body.len())))),
+                        .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(elapsed(response.total())))
+                        .when(wide && !events, |e| e.child(div().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(size_text(response.body.len())))),
                 ),
             )
             .child(div().flex_1().min_h_0().child(content))
@@ -643,14 +681,14 @@ impl Roundtrip {
     /// 变量替换以后真正发出去的内容，包括自动补上的请求头。
     fn sent_view(&self, outcome: &Outcome, cx: &mut Context<Self>) -> impl IntoElement {
         let (sent, hops, muted): (&Sent, _, _) = (&outcome.sent, &outcome.hops, cx.theme().muted_foreground);
-        let hops = hops.iter().enumerate().map(|(ix, hop)| row(cx).child(div().text_color(cx.theme().yellow).child(hop.status.to_string())).child(div().flex_1().min_w_0().child(selectable(("hop", ix), format!("{} {}", hop.method, hop.url)))).child(div().text_color(muted).child(elapsed(hop.time))));
+        let hops = hops.iter().enumerate().map(|(ix, hop)| row(cx).child(div().text_color(status_color(hop.status, cx)).child(hop.status.to_string())).child(div().flex_1().min_w_0().child(selectable(("hop", ix), format!("{} {}", hop.method, hop.url)))).child(div().text_color(muted).child(elapsed(hop.time))));
         let hops: Vec<_> = hops.collect();
         let body: String = sent.body.chars().take(20_000).collect();
         let clipped = body.len() < sent.body.len();
         // 界面上只显示开头，复制的是完整内容
-        let copy = Button::new("copy-sent-body").ghost().xsmall().icon(IconName::Copy).label(t("复制请求体")).on_click(cx.listener(|this, _, window, cx| {
+        let copy = Button::new("copy-sent-body").ghost().xsmall().icon(if self.did_copy("sent", 0) { IconName::CircleCheck } else { IconName::Copy }).label(t("复制请求体")).on_click(cx.listener(|this, _, _, cx| {
             if let Some(outcome) = this.done() {
-                this.copy(outcome.sent.body.clone(), "已复制请求体", window, cx);
+                this.copy_inline("sent", 0, outcome.sent.body.clone(), cx);
             }
         }));
         v_flex()
@@ -706,7 +744,41 @@ impl Roundtrip {
                     .context_menu(move |menu, _, cx| {
                         let this = view.read(cx);
                         let menu = match this.value_here(cx) {
-                            Some((path, _)) => menu.menu(tf("用 {} 添加断言", &[&path]), Box::new(AssertHere)).menu(tf("把 {} 提取成变量", &[&path]), Box::new(ExtractHere)).separator(),
+                            Some((path, json)) => {
+                                let copy = |label: &'static str, text: String| {
+                                    let target = view.clone();
+                                    PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
+                                        target.update(cx, |this, cx| this.copy(text.clone(), "已复制", window, cx));
+                                    })
+                                };
+                                let mut menu = menu;
+                                if let Some(value) = model::lookup(&json, &path) {
+                                    menu = menu.item(copy("复制值", plain(value)));
+                                }
+                                if let Some((_, key)) = path.rsplit_once('.').filter(|(_, key)| !key.contains('[')) {
+                                    menu = menu.item(copy("复制字段名", key.into()));
+                                }
+                                menu = menu.item(copy("复制 JSONPath", path.clone()));
+                                let mut parent = path.as_str();
+                                while let Some(at) = parent.rfind(['.', '[']) {
+                                    parent = &parent[..at];
+                                    if let Some(object) = model::lookup(&json, parent).filter(|v| v.is_object()) {
+                                        menu = menu.item(copy("复制所在对象", object.to_string()));
+                                        break;
+                                    }
+                                }
+                                if path != "$" && !path.contains('*') {
+                                    let (target, query) = (view.clone(), path.clone());
+                                    menu = menu.item(PopupMenuItem::new(t("用此字段筛选")).on_click(move |_, window, cx| {
+                                        target.update(cx, |this, cx| {
+                                            this.view = BodyView::Pretty;
+                                            this.find.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
+                                            this.find_changed(window, cx);
+                                        });
+                                    }));
+                                }
+                                menu.separator().menu(tf("用 {} 添加断言", &[&path]), Box::new(AssertHere)).menu(tf("把 {} 提取成变量", &[&path]), Box::new(ExtractHere)).separator()
+                            }
                             None => menu,
                         };
                         default_context_menu(menu, this.response.read(cx).context_menu_capabilities())
@@ -725,8 +797,15 @@ impl Roundtrip {
                     .child(bar)
                     .children(note.map(|note| div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(note)))
                     .when(matches!(self.view, BodyView::Pretty | BodyView::Raw | BodyView::Hex), |e| e.child(self.find_box(cx)))
-                    .child(Button::new("save-body").ghost().small().icon(Glyph::Download).tooltip(t("保存到本地")).on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))))
-                    .child(Button::new("copy-body").ghost().small().icon(IconName::Copy).tooltip(t("复制响应体")).on_click(cx.listener(|this, _, window, cx| {
+                    .when(self.matches.is_some(), |e| e.child(Button::new("save-filter").ghost().small().icon(Glyph::Download).tooltip(t("保存筛选结果"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let data = this.lines.as_ref().map_or_else(|| Content::from(this.response.read(cx).value().to_string().into_bytes()), |lines| lines.text().clone());
+                            this.save_response_file("filtered.json", move |path| std::fs::write(path, &*data), window, cx);
+                        }))))
+                    .child(Button::new("save-body").ghost().small().icon(if self.matches.is_some() { Glyph::File } else { Glyph::Download }).tooltip(t("保存完整响应")).on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))))
+                    .child(Button::new("copy-body").ghost().small().icon(if self.did_copy("body", 0) { IconName::CircleCheck } else { IconName::Copy })
+                        .disabled(self.missed || self.preparing.is_some())
+                        .tooltip(if self.matches.is_some() { t("复制筛选结果") } else { t("复制响应体") }).on_click(cx.listener(|this, _, window, cx| {
                         let Some(outcome) = this.done() else { return };
                         let source = this.lines.as_ref().map_or(&outcome.response.body, Lines::text);
                         let text = match this.view {
@@ -737,14 +816,14 @@ impl Roundtrip {
                             }
                             _ => String::from_utf8_lossy(source).into_owned(),
                         };
-                        this.copy(text, "已复制响应体", window, cx);
+                        this.copy_inline("body", 0, text, cx);
                     }))),
             )
             .child(div().flex_1().min_h_0().pt_1().child(content))
     }
 
-    /// 响应体里右键点到的那个 JSON 值：路径和内容，对象和数组没有内容。
-    fn value_here(&self, cx: &App) -> Option<(String, Option<String>)> {
+    /// 返回路径和根对象，右键菜单还要读取上层对象。
+    fn value_here(&self, cx: &App) -> Option<(String, Value)> {
         // 按路径筛选以后看到的不是完整的内容，位置对不上
         if !self.path.is_empty() || self.lines.is_some() || !matches!(self.view, BodyView::Pretty | BodyView::Raw) {
             return None;
@@ -753,14 +832,14 @@ impl Roundtrip {
         let state = self.response.read(cx);
         let json: Value = serde_json::from_slice(&response.body).ok()?;
         let path = model::path_at(&state.value(), state.context_menu_offset().unwrap_or_else(|| state.cursor()))?;
-        let value = model::lookup(&json, &path)?;
-        let shown = (!value.is_object() && !value.is_array()).then(|| plain(value));
-        Some((path, shown))
+        model::lookup(&json, &path)?;
+        Some((path, json))
     }
 
     /// 用右键点到的值加一条断言：单个的值要相等，对象和数组只要存在。
     pub fn assert_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((source, value)) = self.value_here(cx) else { return };
+        let Some((source, json)) = self.value_here(cx) else { return };
+        let value = model::lookup(&json, &source).filter(|v| !v.is_object() && !v.is_array()).map(plain);
         let op = if value.is_some() { Op::Eq } else { Op::Exists };
         let row = self.assert_row(&Assert { source, op, expect: value.unwrap_or_default() }, window, cx);
         self.asserts.push(row);
@@ -845,14 +924,14 @@ impl Roundtrip {
     }
 
     fn raw_actions(&self, id: usize, cx: &mut Context<Self>) -> Div {
-        let copy = Button::new("copy-sse").ghost().xsmall().icon(IconName::Copy).tooltip(t("复制原文"))
+        let copy = Button::new("copy-sse").ghost().xsmall().icon(if self.did_copy("sse", id) { IconName::CircleCheck } else { IconName::Copy }).tooltip(t("复制原文"))
             .on_click(cx.listener(move |this, _, window, cx| {
                 let Some(raw) = this.streams.get(&id).and_then(|s| s.raw.as_ref()) else { return };
                 let snapshot = raw.snapshot();
                 cx.spawn_in(window, async move |this, cx| {
                     let text = cx.background_spawn(async move { snapshot.text() }).await;
                     this.update_in(cx, |this, window, cx| match text {
-                        Ok(text) => this.copy(text, "已复制", window, cx),
+                        Ok(text) => this.copy_inline("sse", id, text, cx),
                         Err(e) => window.push_notification(toast(notification::NotificationType::Error, e.to_string()), cx),
                     }).ok();
                 }).detach();
@@ -890,8 +969,41 @@ impl Roundtrip {
         } else if messages.is_empty() {
             let (title, hint) = if protocol == Protocol::Ws { (t("还没有消息"), t("点“连接”后，收到的内容会按时间排在这里。")) } else { (t("还没有事件"), t("新收到的事件会排在这里。")) };
             scene(Some(if waiting { Route::Moving } else { Route::Idle }), title, hint, cx).into_any_element()
+        } else if let Some(stream) = stream {
+            let shared = protocol != Protocol::Ws;
+            let target = cx.weak_entity();
+            let list = v_flex().id(("messages", id)).size_full().overflow_y_scroll().track_scroll(&stream.scroll)
+                .on_scroll_wheel(move |_, window, _| {
+                    let target = target.clone();
+                    window.on_next_frame(move |_, cx| {
+                        target.update(cx, |this, cx| {
+                            let Some(stream) = this.streams.get_mut(&id) else { return };
+                            if stream.unread > 0 && stream.near_bottom() {
+                                stream.unread = 0;
+                                cx.notify();
+                            }
+                        }).ok();
+                    });
+                })
+                .children(messages.iter().map(|m| self.message(m, shared, cx)));
+            if shared {
+                let detail = match messages.iter().find(|m| m.open) {
+                    Some(message) => self.message_detail(message, true, cx),
+                    None => div().size_full().flex().items_center().justify_center().text_color(muted).child(t("选择事件查看详情")).into_any_element(),
+                };
+                v_resizable("sse-events")
+                    .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                        let color = if handle.is_active() { cx.theme().primary } else { cx.theme().sidebar_accent };
+                        Some(div().absolute().left(relative(0.5)).ml(px(-18.)).w(px(36.)).h(px(3.)).top(px(2.)).rounded_full().bg(color).into_any_element())
+                    }))
+                    .child(resizable_panel().size_range(px(72.)..px(4000.)).child(div().size_full().pb_1().child(list)))
+                    .child(resizable_panel().size_range(px(96.)..px(4000.)).child(div().size_full().pt_1().child(detail)))
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            }
         } else {
-            v_flex().id("messages").size_full().overflow_y_scroll().track_scroll(&self.stream_scroll).children(messages.iter().map(|m| self.message(m, cx))).into_any_element()
+            div().into_any_element()
         };
         v_flex()
             .size_full()
@@ -911,8 +1023,18 @@ impl Roundtrip {
                                 cx.notify();
                             }))
                     ))
-                    .when(raw_view.is_none(), |e| e.child(div().text_color(muted).child(tf("{} 条", &[&messages.len().to_string()]))))
+                    .when(raw_view.is_none() && stream.is_none_or(|s| s.unread == 0), |e| e.child(div().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(tf("{} 条", &[&messages.len().to_string()]))))
                     .when(raw_view.is_some(), |e| e.child(self.raw_actions(id, cx)))
+                    .children(stream.filter(|s| raw_view.is_none() && s.unread > 0).map(|s| {
+                        Button::new("latest").ghost().xsmall().label(tf("↓ {} 条新消息", &[&s.unread.to_string()]))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(stream) = this.streams.get_mut(&id) {
+                                    stream.scroll.scroll_to_bottom();
+                                    stream.unread = 0;
+                                    cx.notify();
+                                }
+                            }))
+                    }))
                     .child(div().flex_1())
                     .child(div().size(px(7.)).rounded_full().bg(tone))
                     .child(div().text_color(tone).child(if connected { t("连接保持中") } else if waiting { t("正在连接") } else { t("未连接") }))
@@ -920,6 +1042,7 @@ impl Roundtrip {
                         e.child(Button::new("clear").ghost().small().label(t("清空")).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(stream) = this.streams.get_mut(&id) {
                                 stream.messages.clear();
+                                stream.unread = 0;
                                 if let Some(raw) = &stream.raw { raw.clear(); }
                                 if stream.raw_view.is_some() {
                                     stream.raw_view = Some(crate::sse::View::new());
@@ -933,7 +1056,7 @@ impl Roundtrip {
             .child(div().flex_1().min_h_0().child(content))
     }
 
-    fn message(&self, message: &Message, cx: &mut Context<Self>) -> AnyElement {
+    fn message(&self, message: &Message, shared: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (mono, muted) = (theme.mono_font_family.clone(), theme.muted_foreground);
         let key = message.id;
@@ -955,12 +1078,26 @@ impl Roundtrip {
             .border_b_1()
             .border_color(theme.border)
             .font_family(mono)
+            .flex_shrink_0()
             .child(div().w(px(14.)).text_color(color).child(mark))
             .when(!name.is_empty(), |e| e.child(div().text_color(theme.magenta).child(name.to_string())))
             .child(div().flex_1().min_w_0().truncate().when(note, |e| e.text_color(color)).child(short))
             .child(div().text_color(muted).child(message.at.clone()));
         if note {
             return line.into_any_element();
+        }
+        if shared {
+            return line.role(Role::Button).cursor_pointer()
+                .when(message.open, |e| e.bg(theme.primary.opacity(0.12)))
+                .hover(|e| e.bg(theme.accent))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(stream) = this.current.and_then(|id| this.streams.get_mut(&id)) else { return };
+                    for item in stream.messages.iter_mut().filter(|m| m.open && m.id != key) {
+                        item.open = false;
+                        item.big = [None, None];
+                    }
+                    this.edit_message(key, |m| m.open = true, window, cx);
+                })).into_any_element();
         }
         let line = line
             .role(Role::Button)
@@ -971,7 +1108,13 @@ impl Roundtrip {
         if !message.open {
             return line.into_any_element();
         }
-        let text = text.into_owned();
+        v_flex().child(line).child(self.message_detail(message, false, cx)).into_any_element()
+    }
+
+    fn message_detail(&self, message: &Message, shared: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (Event::In(_, text) | Event::Out(text)) = &message.event else { return div().into_any_element() };
+        let key = message.id;
+        let theme = cx.theme();
         let font = self.code_font(cx);
         let (json, content) = match &message.big[message.raw as usize] {
             Some(big) => {
@@ -979,10 +1122,10 @@ impl Roundtrip {
                     Big::Editor(state) => Editor::new(state).font(font).appearance(false).readonly(true).h_full().aria_label(t("消息")).into_any_element(),
                     Big::Lines(lines) => lines.view(font, t("消息"), cx).into_any_element(),
                 };
-                (message.json, div().id(("message-body", key)).h(px(480.)).child(view).into_any_element())
+                (message.json, div().id(("message-body", key)).when(shared, |e| e.flex_1().min_h_0()).when(!shared, |e| e.h(px(480.))).child(view).into_any_element())
             }
             None => {
-                let value = serde_json::from_str::<Value>(&text).ok().filter(|v| v.is_object() || v.is_array());
+                let value = serde_json::from_str::<Value>(text).ok().filter(|v| v.is_object() || v.is_array());
                 let body = match &value {
                     Some(value) if !message.raw => serde_json::to_string_pretty(value).unwrap_or_default(),
                     _ => text.clone(),
@@ -992,7 +1135,8 @@ impl Roundtrip {
                 (value.is_some(), view.into_any_element())
             }
         };
-        let detail = v_flex()
+        v_flex()
+            .when(shared, |e| e.size_full().min_h_0())
             .bg(cx.theme().muted)
             .border_b_1()
             .border_color(cx.theme().border)
@@ -1000,22 +1144,30 @@ impl Roundtrip {
             .gap_2()
             .child(
                 h_flex()
-                    .justify_between()
+                    .justify_between().flex_shrink_0().gap_2()
+                    .when(shared, |e| e.child(div().font_family(theme.mono_font_family.clone()).child(message.at.clone())))
                     .when(json, |e| {
                         e.child(segments(("message-view", key), message.raw as usize, [t("格式化"), t("原文")], cx).small().on_click(cx.listener(move |this, ix: &usize, window, cx| {
                             let raw = *ix == 1;
                             this.edit_message(key, |m| m.raw = raw, window, cx);
                         })))
                     })
-                    .child(Button::new(("copy-message", key)).ghost().small().label(t("复制")).on_click(cx.listener(move |this, _, window, cx| this.copy(text.clone(), "已复制", window, cx)))),
+                    .child(Button::new(("copy-message", key)).ghost().small().label(if self.did_copy("message", key) { t("已复制") } else { t("复制") })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(item) = this.current.and_then(|id| this.streams.get(&id)).and_then(|s| s.messages.iter().find(|m| m.id == key)) else { return };
+                            if let Event::In(_, text) | Event::Out(text) = &item.event {
+                                this.copy_inline("message", key, text.clone(), cx);
+                            }
+                        }))),
             )
-            .child(content);
-        v_flex().child(line).child(detail).into_any_element()
+            .child(content).into_any_element()
     }
 
     fn edit_message(&mut self, key: usize, change: impl FnOnce(&mut Message), window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        let Some(message) = self.current.and_then(|id| self.streams.get_mut(&id)).and_then(|s| s.messages.iter_mut().find(|m| m.id == key)) else { return };
+        let Some(stream) = self.current.and_then(|id| self.streams.get_mut(&id)) else { return };
+        let shared = stream.raw.is_some();
+        let Some(message) = stream.messages.iter_mut().find(|m| m.id == key) else { return };
         change(message);
         if !message.open {
             message.big = [None, None];
@@ -1023,7 +1175,7 @@ impl Roundtrip {
         }
         let (Event::In(_, source) | Event::Out(source)) = &message.event else { return };
         let slot = &mut message.big[message.raw as usize];
-        if source.len() <= INLINE || slot.is_some() {
+        if (!shared && source.len() <= INLINE) || slot.is_some() {
             return;
         }
         // 两种样子各整理一次，来回切换时直接用

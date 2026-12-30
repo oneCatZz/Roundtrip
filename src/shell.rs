@@ -124,11 +124,11 @@ impl Roundtrip {
             let (radius, group) = (cx.theme().radius, SharedString::from(format!("open-tab-{id}")));
             // 有的主题里标签底色和标题栏一样，所以自己铺一层，和侧栏的选中项同色
             let fill = active.then(|| div().absolute().inset_0().rounded(radius).bg(theme::selected(cx.theme())));
-            let name = div().min_w_0().truncate().when(!active, |e| e.text_color(cx.theme().muted_foreground)).child(endpoint.name.clone());
+            let name = full_label(("tab-name", id), endpoint.name.clone()).when(!active, |e| e.text_color(cx.theme().muted_foreground));
             // 鼠标移到标签上才显示，盖在标签右端，平时不占位置
             let ground = if active { theme::selected(cx.theme()) } else { cx.theme().sidebar };
             let close = h_flex().absolute().top_0().bottom_0().right_0().px_1().rounded(radius).bg(ground).invisible().group_hover(group.clone(), |e| e.visible()).child(
-                Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
+                Button::new(("close", id)).ghost().xsmall().icon(IconName::Close).tooltip(shortcut(t("关闭标签"), "W")).accessibility_label(tf("关闭 {}", &[&endpoint.name])).on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.close(id, window, cx);
                 })),
@@ -199,7 +199,7 @@ impl Roundtrip {
                 }))))
                 .child(div().flex_1().w_0().min_w_0().overflow_hidden().flex().when(!self.open.is_empty(), |e| e.child(bar.selected_index(selected.unwrap_or(usize::MAX)).children(tabs))))
                 .children(counter.map(|counter| div().flex_shrink_0().child(counter)))
-                .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(t("搜索和命令")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
+                .child(hold(Button::new("palette").ghost().small().icon(Glyph::Search).tooltip(shortcut(t("搜索和命令"), "K")).on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))))
                 .when(safety.mode != 0, |e| e.child(div().text_color(cx.theme().red).child(if safety.mode == 2 { t("只读") } else { t("写入需确认") })))
                 .child(picker("env", Some((Glyph::Braces, t("当前环境"))), tint, envs, self.env_index(), cx, |this, ix, window, cx| this.set_env(ix, window, cx))),
         )
@@ -247,7 +247,7 @@ impl Roundtrip {
                         cx.notify();
                     })))
                     .child(tool("import", Glyph::Import, t("导入")).on_click(cx.listener(|this, _, window, cx| this.import_dialog(window, cx))))
-                    .child(tool("new", Glyph::Plus, t("新建请求")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx)))),
+                    .child(tool("new", Glyph::Plus, shortcut(t("新建请求"), "N")).on_click(cx.listener(|this, _, window, cx| this.edit_dialog(None, window, cx)))),
             )
             .child(div().flex_1().min_h_0().child(if self.show_history { self.history_list(cx).into_any_element() } else { self.tree(cx).into_any_element() }))
             .child(v_flex().mt_2().pt_2().border_t_1().border_color(cx.theme().border).children(self.update_row(cx)).child(self.project_switch(cx)).child(nav("nav-settings", Page::Settings, Glyph::Settings2, t("设置"), cx)))
@@ -314,7 +314,7 @@ impl Roundtrip {
             .when(!active, |e| e.hover(|e| e.bg(cx.theme().accent)))
             .when(active, |e| e.bg(theme::selected(cx.theme())))
             .child(div().min_w(px(32.)).flex_shrink_0().text_size(small).text_color(color).child(label))
-            .child(div().flex_1().min_w_0().truncate().child(visit.name.clone()))
+            .child(full_label(("visit-name", key), visit.name.clone()).flex_1())
             .child(div().flex_shrink_0().text_size(small).text_color(cx.theme().muted_foreground).child(visit.when(true)))
             .on_click(cx.listener(move |this, _, window, cx| this.open_visit(key, window, cx)))
             .context_menu(move |menu, _, cx| Self::side_menu(&view, id, menu, cx))
@@ -406,7 +406,7 @@ impl Roundtrip {
                     div().absolute().inset_0().child(half(false)).child(half(true))
                 })
                 .when(active, |item| item.bg(cx.theme().list_active))
-                .child(h_flex().gap_2().child(div().w(px(50.)).flex_shrink_0().child(label)).child(div().flex_1().min_w_0().truncate().child(endpoint.name.clone())))
+                .child(h_flex().gap_2().child(div().w(px(50.)).flex_shrink_0().child(label)).child(full_label(("request-name", id), endpoint.name.clone()).flex_1()))
                 .on_click(move |_, window, cx| view.update(cx, |this, cx| this.select(id, window, cx)))
         })
         .context_menu(move |_, entry, menu, _, cx| match (entry.item().id.strip_prefix('/'), entry.item().id.parse()) {
@@ -885,6 +885,16 @@ pub fn badge(badge: &str, cx: &App) -> Div {
     div().px(px(5.)).rounded(px(5.)).bg(tone.opacity(0.12)).text_center().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).font_family(cx.theme().mono_font_family.clone()).text_color(badge_text(badge, cx)).child(badge.to_string())
 }
 
+pub fn full_label(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
+    div().id(id).min_w_0().truncate().child(text.clone())
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).max_w(px(520.)).build(window, cx))
+}
+
+pub fn shortcut(label: SharedString, key: &str) -> SharedString {
+    let prefix = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+    format!("{label}  {prefix}{key}").into()
+}
+
 /// 发送的快捷键，给提示文字用。
 pub fn send_keys() -> &'static str {
     if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }
@@ -913,7 +923,13 @@ pub fn toast_with(kind: NotificationType, title: impl Into<SharedString>, detail
 }
 
 pub fn status_color(status: u16, cx: &App) -> Hsla {
-    if status < 400 { cx.theme().green } else { cx.theme().red }
+    match status / 100 {
+        2 => cx.theme().green,
+        3 => cx.theme().blue,
+        4 => rgb(0xe58a30).into(),
+        5 => cx.theme().red,
+        _ => cx.theme().muted_foreground,
+    }
 }
 
 pub fn elapsed(duration: std::time::Duration) -> String {

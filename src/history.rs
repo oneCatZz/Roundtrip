@@ -31,6 +31,8 @@ pub struct Visit {
     /// 接口的文件，相对集合文件夹。
     path: String,
     pub name: String,
+    #[serde(default)]
+    pub environment: Option<String>,
     /// 状态码，出错时为空。
     pub status: Option<u16>,
     /// 内容占多少字节；空表示占用太多，已经清掉了。
@@ -187,7 +189,7 @@ impl History {
     }
 
     /// 记下一次请求，超过上限就清掉最早的。`secrets` 是不能写进文件的值。
-    pub fn add(&mut self, id: usize, path: &str, endpoint: &Endpoint, result: Result<&Outcome, &String>, secrets: &[String]) -> oneshot::Receiver<io::Result<()>> {
+    pub fn add(&mut self, id: usize, path: &str, environment: &str, endpoint: &Endpoint, result: Result<&Outcome, &String>, secrets: &[String]) -> oneshot::Receiver<io::Result<()>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as usize);
         let key = self.visits.first().map_or(now, |v| now.max(v.key + 1));
         let content = result.ok().map(|o| o.response.body.clone());
@@ -202,7 +204,7 @@ impl History {
         });
         let data = serde_json::to_vec(&Detail { folder: endpoint.folder.clone(), endpoint: model::to_toml(endpoint), result: reply });
         let size = data.as_ref().map_or(0, Vec::len) + content.as_ref().map_or(0, |c| c.len());
-        self.visits.insert(0, Visit { key, path: path.into(), name: endpoint.name.clone(), status: result.ok().map(|o| o.response.status), size: Some(size as u64), id });
+        self.visits.insert(0, Visit { key, path: path.into(), environment: Some(environment.into()), name: endpoint.name.clone(), status: result.ok().map(|o| o.response.status), size: Some(size as u64), id });
 
         let mut old: Vec<usize> = self.visits.drain(MAX_VISITS.min(self.visits.len())..).map(|v| v.key).collect();
         let mut used = 0;
