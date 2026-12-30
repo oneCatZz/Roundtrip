@@ -442,9 +442,17 @@ impl Roundtrip {
                 self.view = BodyView::Raw;
                 self.show_response(window, cx);
             }
+            self.find_open = true;
             self.find.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
         }
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find.update(cx, |s, cx| s.set_value("", window, cx));
+        self.find_changed(window, cx);
+        window.blur(cx);
     }
 
     fn find_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -457,28 +465,27 @@ impl Roundtrip {
             None => self.response.read(cx).search_session().matcher.label(),
         };
         let no_hits = label == "0/0";
-        let step = |id: &'static str, icon, tip: SharedString, forward: bool, cx: &mut Context<Self>| Button::new(id).ghost().xsmall().icon(icon).disabled(no_hits || self.finding.is_some()).tooltip(tip).on_click(cx.listener(move |this, _, _, cx| this.find_next(forward, cx)));
+        let step = |id: &'static str, icon, tip: SharedString, forward: bool, cx: &mut Context<Self>| Button::new(id).ghost().xsmall().icon(icon).disabled(!searching || no_hits || self.finding.is_some()).tooltip(tip).on_click(cx.listener(move |this, _, _, cx| this.find_next(forward, cx)));
         h_flex()
-            .flex_1()
-            .min_w_0()
-            .justify_end()
+            .absolute().top_2().right_4()
+            .w(px(356.)).max_w(relative(0.9))
+            .p_1().rounded(cx.theme().radius_lg)
+            .bg(cx.theme().popover).text_color(cx.theme().popover_foreground)
+            .border_1().border_color(cx.theme().border).shadow_md()
             .gap_1()
-            .child(div().min_w(px(64.)).max_w(px(220.)).flex_1()
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.find.update(cx, |s, cx| s.set_value("", window, cx));
-                        this.find_changed(window, cx);
-                        window.blur(cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_find(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().min_w_0().flex_1().child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
             // 搜索和路径筛选共用右侧空间，切换模式或命中数变化时输入框不移动。
             .child(
-                h_flex().w(px(120.)).max_w(relative(0.55)).flex_shrink_0().justify_end().gap_1()
+                h_flex().w(px(104.)).max_w(relative(0.42)).flex_shrink_0().justify_end().gap_1()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .when(searching, |e| {
-                        e.child(crate::shell::full_label("find-count", label).text_color(if no_hits { cx.theme().red } else { cx.theme().muted_foreground }))
+                    .when(self.path.is_empty(), |e| {
+                        e.when(searching, |e| e.child(crate::shell::full_label("find-count", label).text_color(if no_hits { cx.theme().red } else { cx.theme().muted_foreground })))
                             .child(step("find-previous", IconName::ChevronUp, format!("{}  Shift+Enter", t("上一处")).into(), false, cx))
                             .child(step("find-next", IconName::ChevronDown, format!("{}  Enter", t("下一处")).into(), true, cx))
                     })
@@ -492,6 +499,8 @@ impl Roundtrip {
                                 })))
                     }),
             )
+            .child(Button::new("close-find").ghost().xsmall().icon(IconName::Close).tooltip("Esc")
+                .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
     }
 
     // ---- 看历史记录和对比 ----
@@ -725,6 +734,7 @@ impl Roundtrip {
         if response.body.is_empty() {
             return empty(t("没有响应体"), t("服务端没有返回内容。"), cx);
         }
+        let searchable = matches!(self.view, BodyView::Pretty | BodyView::Raw | BodyView::Hex);
         let list = outcome.views;
         let names = list.iter().map(|v| match v {
             BodyView::Pretty => t("格式化"),
@@ -788,8 +798,12 @@ impl Roundtrip {
                     .gap_2()
                     .flex_shrink_0()
                     .child(bar)
-                    .children(note.map(|note| div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(note)))
-                    .when(matches!(self.view, BodyView::Pretty | BodyView::Raw | BodyView::Hex), |e| e.child(self.find_box(cx)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).children(note))
+                    .when(searchable, |e| e.child(Button::new("open-find").ghost().small().icon(Glyph::Search)
+                        .selected(self.find_open).tooltip(crate::shell::shortcut(t("搜索响应体"), "F"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.find_open { this.close_find(window, cx) } else { this.focus_find(window, cx) }
+                        }))))
                     .child(Button::new("save-body").ghost().small().icon(if self.matches.is_some() { Glyph::File } else { Glyph::Download }).tooltip(t("保存完整响应")).on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))))
                     .child(Button::new("copy-body").ghost().small().icon(if self.did_copy("body", 0) { IconName::CircleCheck } else { IconName::Copy })
                         .disabled(self.missed || self.preparing.is_some())
@@ -807,7 +821,8 @@ impl Roundtrip {
                         this.copy_inline("body", 0, text, cx);
                     }))),
             )
-            .child(div().flex_1().min_h_0().pt_1().child(content))
+            .child(div().relative().flex_1().min_h_0().pt_1().child(content)
+                .when(searchable && self.find_open, |e| e.child(self.find_box(cx))))
     }
 
     /// 返回路径和根对象，右键菜单还要读取上层对象。
@@ -846,6 +861,7 @@ impl Roundtrip {
         self.view = BodyView::Pretty;
         self.find.update(cx, |s, cx| s.set_value(path, window, cx));
         self.find_changed(window, cx);
+        self.focus_find(window, cx);
     }
 
     /// 用右键点到的值加一条断言：单个的值要相等，对象和数组只要存在。

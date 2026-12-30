@@ -361,6 +361,7 @@ pub struct Roundtrip {
     pub preparing: Option<Task<()>>,
     /// 在响应体里搜索，或者按 JSON 路径筛选。
     pub find: Entity<InputState>,
+    pub find_open: bool,
     pub finding: Option<Task<()>>,
     /// 正在用的 JSON 路径，空表示显示全部。
     pub path: String,
@@ -576,6 +577,7 @@ impl Roundtrip {
             lines: None,
             preparing: None,
             find,
+            find_open: false,
             finding: None,
             path: String::new(),
             missed: false,
@@ -861,6 +863,7 @@ impl Roundtrip {
         self.stay = endpoint.stay;
         self.timeout.update(cx, |s, cx| s.set_value(endpoint.timeout.map(|t| t.to_string()).unwrap_or_default(), window, cx));
         (self.past, self.opening, self.versus) = (None, None, None);
+        self.find_open = false;
         self.find.update(cx, |s, cx| s.set_value("", window, cx));
         let tabs = crate::request::tabs(endpoint.protocol);
         if endpoint.protocol != self.loaded || !tabs.contains(&self.req_tab) {
