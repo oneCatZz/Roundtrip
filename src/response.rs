@@ -448,7 +448,8 @@ impl Roundtrip {
     }
 
     fn find_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let searching = !self.find.read(cx).value().is_empty() && self.path.is_empty() && !self.missed;
+        let query = self.find.read(cx).value();
+        let searching = !query.is_empty() && query != "$" && self.path.is_empty() && !self.missed;
         let label = match &self.lines {
             _ if self.finding.is_some() => "…".into(),
             Some(lines) if lines.found() == 0 => "0/0".into(),
@@ -472,13 +473,25 @@ impl Roundtrip {
                     }
                 }))
                 .child(Input::new(&self.find).small().cleanable(true).aria_label(t("搜索响应体"))))
-            .children(self.matches.map(|n| div().flex_shrink_0().font_family(cx.theme().mono_font_family.clone()).child(tf("{} 项", &[&n.to_string()]))))
-            .when(self.missed, |e| e.child(div().text_color(cx.theme().red).child("0")))
-            .when(searching, |e| {
-                e.child(div().flex_shrink_0().font_family(cx.theme().mono_font_family.clone()).text_color(if no_hits { cx.theme().red } else { cx.theme().muted_foreground }).child(label))
-                    .child(step("find-previous", IconName::ChevronUp, format!("{}  Shift+Enter", t("上一处")).into(), false, cx))
-                    .child(step("find-next", IconName::ChevronDown, format!("{}  Enter", t("下一处")).into(), true, cx))
-            })
+            // 搜索和路径筛选共用右侧空间，切换模式或命中数变化时输入框不移动。
+            .child(
+                h_flex().w(px(120.)).max_w(relative(0.55)).flex_shrink_0().justify_end().gap_1()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .when(searching, |e| {
+                        e.child(crate::shell::full_label("find-count", label).text_color(if no_hits { cx.theme().red } else { cx.theme().muted_foreground }))
+                            .child(step("find-previous", IconName::ChevronUp, format!("{}  Shift+Enter", t("上一处")).into(), false, cx))
+                            .child(step("find-next", IconName::ChevronDown, format!("{}  Enter", t("下一处")).into(), true, cx))
+                    })
+                    .when(self.missed, |e| e.child(div().text_color(cx.theme().red).child("0")))
+                    .when_some(self.matches, |e, n| {
+                        e.child(crate::shell::full_label("filter-count", tf("{} 项", &[&n.to_string()])))
+                            .child(Button::new("save-filter").ghost().small().icon(Glyph::Download).tooltip(t("保存筛选结果"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let data = this.lines.as_ref().map_or_else(|| Content::from(this.response.read(cx).value().to_string().into_bytes()), |lines| lines.text().clone());
+                                    this.save_response_file("filtered.json", move |path| std::fs::write(path, &*data), window, cx);
+                                })))
+                    }),
+            )
     }
 
     // ---- 看历史记录和对比 ----
@@ -777,11 +790,6 @@ impl Roundtrip {
                     .child(bar)
                     .children(note.map(|note| div().flex_1().min_w_0().truncate().text_color(cx.theme().muted_foreground).child(note)))
                     .when(matches!(self.view, BodyView::Pretty | BodyView::Raw | BodyView::Hex), |e| e.child(self.find_box(cx)))
-                    .when(self.matches.is_some(), |e| e.child(Button::new("save-filter").ghost().small().icon(Glyph::Download).tooltip(t("保存筛选结果"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let data = this.lines.as_ref().map_or_else(|| Content::from(this.response.read(cx).value().to_string().into_bytes()), |lines| lines.text().clone());
-                            this.save_response_file("filtered.json", move |path| std::fs::write(path, &*data), window, cx);
-                        }))))
                     .child(Button::new("save-body").ghost().small().icon(if self.matches.is_some() { Glyph::File } else { Glyph::Download }).tooltip(t("保存完整响应")).on_click(cx.listener(|this, _, window, cx| this.save_body(window, cx))))
                     .child(Button::new("copy-body").ghost().small().icon(if self.did_copy("body", 0) { IconName::CircleCheck } else { IconName::Copy })
                         .disabled(self.missed || self.preparing.is_some())
