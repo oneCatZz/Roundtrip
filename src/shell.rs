@@ -6,7 +6,7 @@ use crate::{
     history::Visit,
     i18n::{t, tf, tr},
     import,
-    model::{Endpoint, Protocol},
+    model::{self, Endpoint, Protocol},
     theme,
     update::Update,
 };
@@ -21,6 +21,7 @@ use gpui_kit::{
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         notification::{Notification, NotificationType},
         tab::{Tab, TabBar},
+        tooltip::Tooltip,
         tree::tree,
         *,
     },
@@ -78,6 +79,11 @@ impl Render for Roundtrip {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.go(Page::Settings, cx)))
             .on_action(cx.listener(|this, _: &FindInResponse, window, cx| this.focus_find(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyJsonValue, window, cx| this.copy_json_here(window, cx, |json, path| model::lookup(json, path).map(model::plain))))
+            .on_action(cx.listener(|this, _: &CopyJsonKey, window, cx| this.copy_json_here(window, cx, |_, path| path.rsplit_once('.').map(|(_, key)| key.to_string()))))
+            .on_action(cx.listener(|this, _: &CopyJsonPath, window, cx| this.copy_json_here(window, cx, |_, path| Some(path.to_string()))))
+            .on_action(cx.listener(|this, _: &CopyJsonObject, window, cx| this.copy_json_here(window, cx, |json, path| Self::parent_object(json, path).map(ToString::to_string))))
+            .on_action(cx.listener(|this, _: &FilterJsonHere, window, cx| this.filter_json_here(window, cx)))
             .on_action(cx.listener(|this, _: &AssertHere, window, cx| this.assert_here(window, cx)))
             .on_action(cx.listener(|this, _: &ExtractHere, window, cx| this.extract_here(window, cx)))
             .child(self.title_bar(window, cx))

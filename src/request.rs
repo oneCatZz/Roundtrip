@@ -24,6 +24,7 @@ use gpui_kit::{
         resizable::resizable_panel,
         spinner::Spinner,
         tab::TabBar,
+        tooltip::Tooltip,
         *,
     },
     prelude::FluentBuilder as _,

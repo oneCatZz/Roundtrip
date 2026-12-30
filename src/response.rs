@@ -22,6 +22,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         resizable::resizable_panel,
         tab::TabBar,
+        tooltip::Tooltip,
         table::{Column, DataTable, TableDelegate, TableState},
         *,
     },
@@ -466,7 +467,7 @@ impl Roundtrip {
                     if event.keystroke.key == "escape" {
                         this.find.update(cx, |s, cx| s.set_value("", window, cx));
                         this.find_changed(window, cx);
-                        window.blur();
+                        window.blur(cx);
                         cx.stop_propagation();
                     }
                 }))
@@ -745,37 +746,16 @@ impl Roundtrip {
                         let this = view.read(cx);
                         let menu = match this.value_here(cx) {
                             Some((path, json)) => {
-                                let copy = |label: &'static str, text: String| {
-                                    let target = view.clone();
-                                    PopupMenuItem::new(t(label)).on_click(move |_, window, cx| {
-                                        target.update(cx, |this, cx| this.copy(text.clone(), "已复制", window, cx));
-                                    })
-                                };
-                                let mut menu = menu;
-                                if let Some(value) = model::lookup(&json, &path) {
-                                    menu = menu.item(copy("复制值", plain(value)));
+                                let mut menu = menu.menu(t("复制值"), Box::new(CopyJsonValue));
+                                if path.rsplit_once('.').is_some_and(|(_, key)| !key.contains('[')) {
+                                    menu = menu.menu(t("复制字段名"), Box::new(CopyJsonKey));
                                 }
-                                if let Some((_, key)) = path.rsplit_once('.').filter(|(_, key)| !key.contains('[')) {
-                                    menu = menu.item(copy("复制字段名", key.into()));
-                                }
-                                menu = menu.item(copy("复制 JSONPath", path.clone()));
-                                let mut parent = path.as_str();
-                                while let Some(at) = parent.rfind(['.', '[']) {
-                                    parent = &parent[..at];
-                                    if let Some(object) = model::lookup(&json, parent).filter(|v| v.is_object()) {
-                                        menu = menu.item(copy("复制所在对象", object.to_string()));
-                                        break;
-                                    }
+                                menu = menu.menu(t("复制 JSONPath"), Box::new(CopyJsonPath));
+                                if Self::parent_object(&json, &path).is_some() {
+                                    menu = menu.menu(t("复制所在对象"), Box::new(CopyJsonObject));
                                 }
                                 if path != "$" && !path.contains('*') {
-                                    let (target, query) = (view.clone(), path.clone());
-                                    menu = menu.item(PopupMenuItem::new(t("用此字段筛选")).on_click(move |_, window, cx| {
-                                        target.update(cx, |this, cx| {
-                                            this.view = BodyView::Pretty;
-                                            this.find.update(cx, |s, cx| s.set_value(query.clone(), window, cx));
-                                            this.find_changed(window, cx);
-                                        });
-                                    }));
+                                    menu = menu.menu(t("用此字段筛选"), Box::new(FilterJsonHere));
                                 }
                                 menu.separator().menu(tf("用 {} 添加断言", &[&path]), Box::new(AssertHere)).menu(tf("把 {} 提取成变量", &[&path]), Box::new(ExtractHere)).separator()
                             }
@@ -834,6 +814,30 @@ impl Roundtrip {
         let path = model::path_at(&state.value(), state.context_menu_offset().unwrap_or_else(|| state.cursor()))?;
         model::lookup(&json, &path)?;
         Some((path, json))
+    }
+
+    pub fn parent_object<'a>(json: &'a Value, mut path: &str) -> Option<&'a Value> {
+        while let Some(at) = path.rfind(['.', '[']) {
+            path = &path[..at];
+            if let Some(object) = model::lookup(json, path).filter(|v| v.is_object()) {
+                return Some(object);
+            }
+        }
+        None
+    }
+
+    pub fn copy_json_here(&self, window: &mut Window, cx: &mut Context<Self>, select: impl FnOnce(&Value, &str) -> Option<String>) {
+        let Some((path, json)) = self.value_here(cx) else { return };
+        if let Some(text) = select(&json, &path) {
+            self.copy(text, "已复制", window, cx);
+        }
+    }
+
+    pub fn filter_json_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.value_here(cx) else { return };
+        self.view = BodyView::Pretty;
+        self.find.update(cx, |s, cx| s.set_value(path, window, cx));
+        self.find_changed(window, cx);
     }
 
     /// 用右键点到的值加一条断言：单个的值要相等，对象和数组只要存在。
@@ -973,7 +977,7 @@ impl Roundtrip {
             let shared = protocol != Protocol::Ws;
             let target = cx.weak_entity();
             let list = v_flex().id(("messages", id)).size_full().overflow_y_scroll().track_scroll(&stream.scroll)
-                .on_scroll_wheel(move |_, window, _| {
+                .on_scroll(move |_, window, _| {
                     let target = target.clone();
                     window.on_next_frame(move |_, cx| {
                         target.update(cx, |this, cx| {

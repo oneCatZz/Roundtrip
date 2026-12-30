@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings, PasteCurl, FindInResponse, AssertHere, ExtractHere]);
+actions!([SendRequest, OpenPalette, NewRequest, CloseTab, OpenSettings, PasteCurl, FindInResponse, AssertHere, ExtractHere, CopyJsonValue, CopyJsonKey, CopyJsonPath, CopyJsonObject, FilterJsonHere]);
 
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
